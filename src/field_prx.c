@@ -191,6 +191,26 @@ int psp_field_image_load(const char *path, uint32_t eboot_info) {
     if (psp_mem_write_block(vaddr, d + off, filesz) != 0) {
         free(d); fprintf(stderr, "field PRX: cannot place the image\n"); return -1;
     }
+    {
+        const char *lang = getenv("SETO_LANG");
+        if (lang && (strcmp(lang, "pt-br") == 0 || strcmp(lang, "PT-BR") == 0)) {
+            static const uint8_t pat[20] = {
+                's',0,'t',0, 0,0, 'n',0,'d',0, 0,0, 'r',0,'d',0, 0,0, 't',0
+            };
+            static const uint8_t repl[22] = {
+                'd',0,'e',0, 0,0, 'd',0,'e',0, 0,0, 'd',0,'e',0, 0,0, 'd',0,'e',0
+            };
+            if (filesz >= sizeof repl) {
+                for (uint32_t pos = 0; pos + sizeof repl <= filesz; pos += 2) {
+                    if (memcmp(d + off + pos, pat, sizeof pat) == 0 &&
+                        d[off + pos + 20] == 'h' && d[off + pos + 21] == 0) {
+                        psp_mem_write_block(vaddr + pos, repl, sizeof repl);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (psp_read32(vaddr) != rd32(d + off) ||
         (memsz > filesz && psp_read8(vaddr + filesz) != 0)) {
         free(d); fprintf(stderr, "field PRX: image read-back failed\n"); return -1;

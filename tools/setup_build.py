@@ -220,6 +220,10 @@ def ensure_psprecomp(jobs, clean=False):
         run(["git", "-C", pre_dir, "apply", "--whitespace=nowarn", os.path.join(ROOT, "patches", "psprecomp-5ca18fa-s10-duel-scene-full.patch")])
         run(["git", "-C", pre_dir, "apply", "--whitespace=nowarn", os.path.join(ROOT, "patches", "psprecomp-5ca18fa-b23-stack-frames.patch")])
 
+    iofile_path = os.path.join(pre_dir, "src", "hle", "iofilemgr.c")
+    if "lang_resolve_lbn" not in open(iofile_path, "r", encoding="utf-8").read():
+        run(["git", "-C", pre_dir, "apply", "--whitespace=nowarn", os.path.join(ROOT, "patches", "psprecomp-5ca18fa-s11-lang-vfs.patch")])
+
     if clean or not os.path.isfile(recomp_exe):
         gen = pick_cmake_generator()
         cfg_cmd = [
@@ -438,6 +442,13 @@ def build_gx_data_and_patch(tf1_iso, tf3_iso):
         "--out-names", os.path.join(GX_DATA_DIR, "tf3_card_names.h"),
     ])
     run([sys.executable, os.path.join(ROOT, "tools", "apply_phase_c_patches.py")])
+    ptbr_cards = os.path.join(ROOT, "lang", "pt-br", "cards_ptbr.json.gz")
+    if os.path.isfile(ptbr_cards):
+        run([
+            sys.executable, os.path.join(ROOT, "tools", "build_ptbr_vfs.py"),
+            "--tf1-iso", tf1_iso,
+            "--gx-data-dir", GX_DATA_DIR,
+        ])
 
 
 def build_host(tf3_iso, jobs):

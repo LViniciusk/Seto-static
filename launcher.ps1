@@ -100,6 +100,7 @@ $defaults = [ordered]@{
     filter       = '0'
     post_filter  = '0'
     present      = 'ged'
+    lang         = 'en'
     iso          = ''
     tf3_iso      = ''
     eboot        = 'build/reloc/elf/eboot-reloc.elf'
@@ -365,10 +366,32 @@ function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
     if (![string]::IsNullOrWhiteSpace($cfg.nickname)) {
         $env:SETO_NICKNAME = [string]$cfg.nickname
     }
+    $langVal = if ([string]::IsNullOrWhiteSpace($cfg.lang)) { 'en' } else { ([string]$cfg.lang).Trim().ToLowerInvariant() }
+    if ($langVal -eq 'pt-br') {
+        $langCardInfo = Join-Path $repoRoot 'build/lang/pt-br/lbn_0004b1e0.ehp'
+        $langSrcCards = Join-Path $repoRoot 'lang/pt-br/cards_ptbr.json.gz'
+        $langSrcZip   = Join-Path $repoRoot 'lang/pt-br/ehp_text_overrides.zip'
+        $needsLangBuild = (-not (Test-Path -LiteralPath $langCardInfo -PathType Leaf)) -or
+            ((Test-Path -LiteralPath $langSrcCards -PathType Leaf) -and ((Get-Item -LiteralPath $langCardInfo).LastWriteTimeUtc -lt (Get-Item -LiteralPath $langSrcCards).LastWriteTimeUtc)) -or
+            ((Test-Path -LiteralPath $langSrcZip -PathType Leaf) -and ((Get-Item -LiteralPath $langCardInfo).LastWriteTimeUtc -lt (Get-Item -LiteralPath $langSrcZip).LastWriteTimeUtc))
+        if ($needsLangBuild -and -not $DryRun) {
+            if (!(Test-Path -LiteralPath $langSrcCards -PathType Leaf)) {
+                throw 'Missing lang/pt-br/cards_ptbr.json.gz for PT-BR language mode.'
+            }
+            $pyCmd = Get-Command python -All -ErrorAction SilentlyContinue |
+                Where-Object { $_.Source -and ($_.Source -notlike '*\WindowsApps\*') } |
+                Select-Object -First 1 -ExpandProperty Source
+            if (-not $pyCmd) { throw 'Python is required to build build/lang/pt-br/ VFS files.' }
+            $buildScript = Join-Path $repoRoot 'tools/build_ptbr_vfs.py'
+            & $pyCmd $buildScript --tf1-iso $iso
+            if ($LASTEXITCODE -ne 0) { throw "Failed building PT-BR language data (exit $LASTEXITCODE)." }
+        }
+        $env:SETO_LANG = 'pt-br'
+    }
     if ($DryRun) {
         Write-Output "exe: $exe"
         Write-Output "args: $gameArgs"
-        Write-Output "env: SETO_MANUAL=1 SETO_HOLD_WINDOW=1 SETO_SCALE=$($cfg.scale) SETO_FILTER=$($cfg.filter) SETO_RENDER_SCALE=$($cfg.render_scale) SETO_MSAA=$($cfg.msaa) SETO_POST_FILTER=$($cfg.post_filter) SETO_HD_TEX_DIR=$($cfg.hd_tex_dir)"
+        Write-Output "env: SETO_MANUAL=1 SETO_HOLD_WINDOW=1 SETO_SCALE=$($cfg.scale) SETO_FILTER=$($cfg.filter) SETO_RENDER_SCALE=$($cfg.render_scale) SETO_MSAA=$($cfg.msaa) SETO_POST_FILTER=$($cfg.post_filter) SETO_HD_TEX_DIR=$($cfg.hd_tex_dir) SETO_LANG=$langVal"
         Write-Output "present: $($cfg.present)"
         Write-Output "net: server=$($cfg.server) nickname=$($cfg.nickname)"
         Write-Output "flash0: $flash0"
@@ -684,6 +707,10 @@ $postFilterLabels = [ordered]@{
 $presentLabels = [ordered]@{
     'GDI'    = '0'
     'OpenGL' = 'ged'
+}
+$langLabels = [ordered]@{
+    'English (EN)'     = 'en'
+    'Português (PT-BR)' = 'pt-br'
 }
 
 [xml]$xaml = @'
@@ -1160,6 +1187,18 @@ $presentLabels = [ordered]@{
 
             <Border Style="{StaticResource CardBox}">
                 <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="96"/>
+                        <ColumnDefinition Width="16"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="Language" Style="{StaticResource PathLabel}"/>
+                    <ComboBox x:Name="LangBox" Grid.Column="2"/>
+                </Grid>
+            </Border>
+
+            <Border Style="{StaticResource CardBox}">
+                <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="36"/>
@@ -1359,6 +1398,7 @@ $filterBox = Get-Ctrl 'FilterBox'
 $renderScaleBox = Get-Ctrl 'RenderScaleBox'
 $msaaBox = Get-Ctrl 'MsaaBox'
 $postFilterBox = Get-Ctrl 'PostFilterBox'
+$langBox = Get-Ctrl 'LangBox'
 $renderScaleLabel = Get-Ctrl 'RenderScaleLabel'
 $msaaLabel = Get-Ctrl 'MsaaLabel'
 $postFilterLabel = Get-Ctrl 'PostFilterLabel'
@@ -1408,6 +1448,7 @@ foreach ($k in $presentLabels.Keys) { [void]$presentBox.Items.Add($k) }
 foreach ($k in $renderScaleLabels.Keys) { [void]$renderScaleBox.Items.Add($k) }
 foreach ($k in $msaaLabels.Keys) { [void]$msaaBox.Items.Add($k) }
 foreach ($k in $postFilterLabels.Keys) { [void]$postFilterBox.Items.Add($k) }
+foreach ($k in $langLabels.Keys) { [void]$langBox.Items.Add($k) }
 
 function Set-ColorBrush($hex) {
     $converter = New-Object System.Windows.Media.BrushConverter
@@ -1432,6 +1473,7 @@ function Apply-ConfigToUi($c) {
     $renderScaleLabelVal = ($renderScaleLabels.Keys | Where-Object { $renderScaleLabels[$_] -eq [string]$c.render_scale } | Select-Object -First 1)
     $msaaLabelVal = ($msaaLabels.Keys | Where-Object { $msaaLabels[$_] -eq [string]$c.msaa } | Select-Object -First 1)
     $postFilterLabelVal = ($postFilterLabels.Keys | Where-Object { $postFilterLabels[$_] -eq [string]$c.post_filter } | Select-Object -First 1)
+    $langLabelVal = ($langLabels.Keys | Where-Object { $langLabels[$_] -eq ([string]$c.lang).ToLowerInvariant() } | Select-Object -First 1)
 
     $scaleBox.SelectedItem = if ($scaleLabel) { $scaleLabel } else { '960 x 544 (2x)' }
     $filterBox.SelectedItem = if ($filterLabel) { $filterLabel } else { 'Nearest' }
@@ -1439,6 +1481,7 @@ function Apply-ConfigToUi($c) {
     $renderScaleBox.SelectedItem = if ($renderScaleLabelVal) { $renderScaleLabelVal } else { 'Auto' }
     $msaaBox.SelectedItem = if ($msaaLabelVal) { $msaaLabelVal } else { 'Off' }
     $postFilterBox.SelectedItem = if ($postFilterLabelVal) { $postFilterLabelVal } else { 'Off' }
+    $langBox.SelectedItem = if ($langLabelVal) { $langLabelVal } else { 'English (EN)' }
 
     $isoBox.Text = [string]$c.iso
     $flashBox.Text = [string]$c.flash0
@@ -1465,6 +1508,7 @@ function Update-ConfigFromUi {
     $cfg.render_scale = $renderScaleLabels[[string]$renderScaleBox.SelectedItem]
     $cfg.msaa = $msaaLabels[[string]$msaaBox.SelectedItem]
     $cfg.post_filter = $postFilterLabels[[string]$postFilterBox.SelectedItem]
+    $cfg.lang = $langLabels[[string]$langBox.SelectedItem]
     $cfg.iso = $isoBox.Text.Trim()
     $cfg.eboot = 'build/reloc/elf/eboot-reloc.elf'
     $cfg.flash0 = $flashBox.Text.Trim()
