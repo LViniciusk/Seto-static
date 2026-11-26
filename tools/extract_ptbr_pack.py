@@ -22,8 +22,85 @@ import zipfile
 
 import build_gx_carddb as gx
 
-SKIP_MEDIA_EXTS = (".gim", ".gmo", ".at3", ".pmf", ".png")
+SKIP_MEDIA_EXTS = (".gmo", ".at3", ".pmf", ".png")
+START_ALL_EHP = "PSP_GAME/USRDIR/DUEL/START/START_ALL.EHP"
+SKIP_OTHER_LANG_SUFFIXES = ("_f.bin", "_g.bin", "_i.bin", "_s.bin", "_j.bin", "_j.ehf")
 CARDINFO_PATH = "PSP_GAME/USRDIR/DUELSYS/CARDINFO_ENG.EHP"
+
+RESULT_E_PTBR_FIXES = {
+    254: "1º Round",
+    255: "2º Round",
+    256: "3º Round",
+    257: "Gostaria de tentar novamente?\nDesistir aqui fará com que todos os dados não salvos sejam perdidos.",
+    258: "Duelar novamente com as mesmas configurações?",
+    259: "Aguardando a decisão do outro jogador.\nPor favor, aguarde um momento.",
+    260: "O outro jogador não escolheu duelar novamente.\nO duelo será encerrado.",
+    261: "Cards-Chave Destruídos",
+    262: "Bônus de Destruição de Card-Chave",
+    263: 'Invocou "Maligno Raiz do Medo"',
+    264: 'Invocou "Superdragão Quimeratech"',
+    265: 'Usou "Retirada do Escorpião Negro"',
+    266: 'Usou "Portão da Ilusão"',
+    267: "Invocou todas as Bestas Sagradas e venceu o duelo.",
+    268: 'Usou "Retirada do Escorpião Negro" e venceu o duelo.',
+    269: "Recorde",
+    270: "Bônus",
+    271: "Desafio",
+}
+
+
+def repair_strtbl(en_bytes, br_bytes, ptbr_overrides=None):
+    """Fill empty BR entries or broken BR strTbl headers from EN / PT-BR overrides."""
+    if len(en_bytes) < 16:
+        return br_bytes
+    cnt, toff, sbase = struct.unpack_from("<3I", en_bytes, 0)
+    if not (1 <= cnt <= 5000 and toff == 12 and sbase == 12 + cnt * 4 and sbase < len(en_bytes)):
+        return br_bytes
+
+    if len(br_bytes) < 16:
+        return en_bytes
+    c2, t2, sb2 = struct.unpack_from("<3I", br_bytes, 0)
+    if not (t2 == 12 and sb2 == 12 + c2 * 4 and sb2 < len(br_bytes) and c2 >= cnt):
+        return en_bytes
+
+    offs_en = struct.unpack_from(f"<{cnt}I", en_bytes, toff)
+    offs_br = struct.unpack_from(f"<{c2}I", br_bytes, t2)
+    ptbr_overrides = ptbr_overrides or {}
+
+    strings = []
+    changed = False
+    for i in range(cnt):
+        s_en = gx.read_utf16_at(en_bytes, sbase + offs_en[i])
+        s_br = gx.read_utf16_at(br_bytes, sb2 + offs_br[i])
+        if s_en and not s_br:
+            s_br = ptbr_overrides.get(i, s_en)
+            changed = True
+        strings.append(s_br)
+
+    if not changed:
+        return br_bytes
+
+    new_sbase = 12 + cnt * 4
+    str_blob = bytearray()
+    new_offs = []
+    empty_off = None
+    if strings and strings[0] == "":
+        empty_off = 0
+        str_blob.extend(b"\x00\x00")
+        new_offs.append(0)
+        start_i = 1
+    else:
+        start_i = 0
+    for s in strings[start_i:]:
+        if s == "" and empty_off is not None:
+            new_offs.append(empty_off)
+        else:
+            off = len(str_blob)
+            if s == "":
+                empty_off = off
+            str_blob.extend(s.encode("utf-16-le") + b"\x00\x00")
+            new_offs.append(off)
+    return struct.pack("<3I", cnt, 12, new_sbase) + struct.pack(f"<{cnt}I", *new_offs) + bytes(str_blob)
 
 
 def walk_iso(iso_path):
@@ -96,7 +173,9 @@ def extract_tf3_cards(tf3_br_iso, tf3_br_files):
     for idx in range(1, len(cards_list)):
         kid3, nm, ds, _, _, _ = cards_list[idx]
         tf3_cards[str(kid3)] = [nm, ds]
-    return tf3_cards
+    tf3_dlg_indx_b64 = base64.b64encode(ci["DLG_Indx_E.bin"]).decode("ascii")
+    tf3_dlg_text_b64 = base64.b64encode(ci["DLG_Text_E.bin"]).decode("ascii")
+    return tf3_cards, tf3_dlg_indx_b64, tf3_dlg_text_b64
 
 
 def extract_ehp_overrides(tf1_iso, tf1_files, tf1_br_iso, tf1_br_files, out_zip_path):
@@ -127,9 +206,22 @@ def extract_ehp_overrides(tf1_iso, tf1_files, tf1_br_iso, tf1_br_files, out_zip_
             for sub_name, sub_en in map_en.items():
                 if sub_name not in map_br:
                     continue
-                if sub_name.lower().endswith(SKIP_MEDIA_EXTS):
+                sub_lower = sub_name.lower()
+                if sub_lower.endswith(SKIP_MEDIA_EXTS):
+                    continue
+                if sub_lower.endswith((".gim", ".ehf")):
+                    if not (key == START_ALL_EHP and sub_lower.startswith("jyanken20_")):
+                        continue
+                if sub_lower.endswith(SKIP_OTHER_LANG_SUFFIXES):
                     continue
                 sub_br = map_br[sub_name]
+                if sub_lower.endswith(".bin"):
+                    ovr = (
+                        RESULT_E_PTBR_FIXES
+                        if key == "PSP_GAME/USRDIR/DUEL/RESULT/RESULT_E.EHP" and sub_lower == "strtbl.bin"
+                        else None
+                    )
+                    sub_br = repair_strtbl(sub_en, sub_br, ovr)
                 if sub_br == sub_en:
                     continue
                 zf.writestr(f"{lbn_hex}/{sub_name}", sub_br)
@@ -169,7 +261,7 @@ def main():
     tf3_br_files = walk_iso(args.tf3_br_iso)
 
     tf1_cards, dlg_indx_b64, dlg_text_b64 = extract_tf1_cards(args.tf1_br_iso, tf1_br_files)
-    tf3_cards = extract_tf3_cards(args.tf3_br_iso, tf3_br_files)
+    tf3_cards, tf3_dlg_indx_b64, tf3_dlg_text_b64 = extract_tf3_cards(args.tf3_br_iso, tf3_br_files)
 
     cards_payload = {
         "lang": "pt-br",
@@ -177,6 +269,8 @@ def main():
         "tf3_cards": tf3_cards,
         "dlg_indx_b64": dlg_indx_b64,
         "dlg_text_b64": dlg_text_b64,
+        "tf3_dlg_indx_b64": tf3_dlg_indx_b64,
+        "tf3_dlg_text_b64": tf3_dlg_text_b64,
     }
     cards_gz_path = os.path.join(args.out_dir, "cards_ptbr.json.gz")
     with gzip.open(cards_gz_path, "wt", encoding="utf-8", compresslevel=9) as gz:

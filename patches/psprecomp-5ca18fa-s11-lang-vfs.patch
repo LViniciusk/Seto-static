@@ -1,11 +1,44 @@
 diff --git a/src/hle/iofilemgr.c b/src/hle/iofilemgr.c
-index bcb3a5e..ddc8402 100644
+index bcb3a5e..ab56b6f 100644
 --- a/src/hle/iofilemgr.c
 +++ b/src/hle/iofilemgr.c
-@@ -151,6 +151,60 @@ static int gx_file_kind(const char *fname) {
+@@ -151,6 +151,93 @@ static int gx_file_kind(const char *fname) {
      return 0;
  }
  
++static unsigned long g_cutin_ovr_lbn = 0;
++static char g_cutin_ovr_path[1024] = "";
++
++void psp_io_set_cutin_override(unsigned long lbn, const char *host_path) {
++    g_cutin_ovr_lbn = lbn;
++    if (host_path && host_path[0])
++        snprintf(g_cutin_ovr_path, sizeof g_cutin_ovr_path, "%s", host_path);
++    else
++        g_cutin_ovr_path[0] = '\0';
++}
++
++static int cutin_resolve_override(unsigned long lbn, char *out, size_t cap, uint64_t *out_sz, int consume) {
++    if (!g_cutin_ovr_path[0] || lbn != g_cutin_ovr_lbn) return 0;
++#ifdef _WIN32
++    struct _stat64 st;
++    if (_stat64(g_cutin_ovr_path, &st) == 0 && !(st.st_mode & _S_IFDIR)) {
++        if (out && cap > 0) snprintf(out, cap, "%s", g_cutin_ovr_path);
++        if (out_sz) *out_sz = (uint64_t)st.st_size;
++        if (consume) g_cutin_ovr_path[0] = '\0';
++        return 1;
++    }
++#else
++    struct stat st;
++    if (stat(g_cutin_ovr_path, &st) == 0 && !S_ISDIR(st.st_mode)) {
++        if (out && cap > 0) snprintf(out, cap, "%s", g_cutin_ovr_path);
++        if (out_sz) *out_sz = (uint64_t)st.st_size;
++        if (consume) g_cutin_ovr_path[0] = '\0';
++        return 1;
++    }
++#endif
++    return 0;
++}
++
 +static int lang_is_active(char *lang_out, size_t cap) {
 +    const char *env = getenv("SETO_LANG");
 +    if (!env || !env[0]) return 0;
@@ -60,20 +93,51 @@ index bcb3a5e..ddc8402 100644
 +    return 0;
 +}
 +
++static int cutin_resolve_guest_path(const char *guest, char *out, size_t cap, uint64_t *out_sz) {
++    if (!g_cutin_ovr_path[0] || !guest) return 0;
++    size_t glen = strlen(guest);
++    const char *suf = "cutin_abdos01.ehp";
++    size_t slen = strlen(suf);
++    if (glen < slen || !gx_ascii_ieq(guest + glen - slen, suf)) return 0;
++#ifdef _WIN32
++    struct _stat64 st;
++    if (_stat64(g_cutin_ovr_path, &st) == 0 && !(st.st_mode & _S_IFDIR)) {
++        if (out && cap > 0) snprintf(out, cap, "%s", g_cutin_ovr_path);
++        if (out_sz) *out_sz = (uint64_t)st.st_size;
++        return 1;
++    }
++#else
++    struct stat st;
++    if (stat(g_cutin_ovr_path, &st) == 0 && !S_ISDIR(st.st_mode)) {
++        if (out && cap > 0) snprintf(out, cap, "%s", g_cutin_ovr_path);
++        if (out_sz) *out_sz = (uint64_t)st.st_size;
++        return 1;
++    }
++#endif
++    return 0;
++}
++
  static int gx_resolve_override(const char *fname, char *out, size_t cap, uint64_t *out_sz) {
      if (!fname) return 0;
      const char *env = getenv("SETO_GX_DATA_DIR");
-@@ -194,7 +248,8 @@ static FILE *open_lbn(const char *guest, uint64_t *start, uint64_t *end, char *o
+@@ -194,7 +281,35 @@ static FILE *open_lbn(const char *guest, uint64_t *start, uint64_t *end, char *o
          return NULL;
      uint64_t ovr_sz = 0;
      if (ovr_host) ovr_host[0] = '\0';
 -    if (gx_resolve_override(gx_lbn_filename(lbn), ovr_host, ovr_cap, &ovr_sz)) {
-+    if (lang_resolve_lbn(lbn, ovr_host, ovr_cap, &ovr_sz) ||
++    int cutin_hit = cutin_resolve_override(lbn, ovr_host, ovr_cap, &ovr_sz, 0);
++    if (cutin_hit ||
++        lang_resolve_lbn(lbn, ovr_host, ovr_cap, &ovr_sz) ||
 +        gx_resolve_override(gx_lbn_filename(lbn), ovr_host, ovr_cap, &ovr_sz)) {
          FILE *f = fopen(ovr_host, "rb");
          if (f) {
              *start = 0;
-@@ -254,10 +309,18 @@ static void hle_Open(void) {
+             *end = ovr_sz;
++            if (cutin_hit)
++                fprintf(stderr, "io: cutin override LBN 0x%lx -> %s (%llu B)\n",
++                        lbn, ovr_host, (unsigned long long)ovr_sz);
+             if (getenv("PSPRECOMP_TRACE_IO"))
+@@ -254,10 +369,21 @@ static void hle_Open(void) {
              const char *root = getenv("PSPRECOMP_FLASH0");
              if (root)
                  snprintf(host, sizeof host, "%s/%s", root, guest + 8);
@@ -81,6 +145,9 @@ index bcb3a5e..ddc8402 100644
 -            lbn_start = 0;
 -            lbn_end = ovr_sz;
 -            gx_kind = gx_file_kind(gx_guest_filename(guest));
++        } else if (cutin_resolve_guest_path(guest, host, sizeof host, &ovr_sz)) {
++            lbn_start = 0;
++            lbn_end = ovr_sz;
 +        } else {
 +            const char *gx_name = gx_guest_filename(guest);
 +            if (gx_name && !strcmp(gx_name, "cardinfo_eng.ehp") &&
@@ -96,7 +163,7 @@ index bcb3a5e..ddc8402 100644
          }
  
          const char *mode = "rb";
-@@ -367,7 +430,47 @@ static void hle_Read(void) {
+@@ -367,7 +464,47 @@ static void hle_Read(void) {
      uint8_t *tmp = (uint8_t *)malloc(bytes);
      if (!tmp) { psp_ret(0x80020190); return; }
  
@@ -144,19 +211,22 @@ index bcb3a5e..ddc8402 100644
      if (got && psp_mem_write_block(dst, tmp, (uint32_t)got) != 0) {
          /* Fall back to byte-at-a-time so a partially mapped destination still
           * gets what fits, and the bad-access counter records the rest. */
-@@ -454,7 +557,8 @@ static void hle_Getstat(void) {
+@@ -454,7 +591,9 @@ static void hle_Getstat(void) {
          sscanf(guest, "disc0:/sce_lbn0x%lx_size0x%lx", &lbn, &lbn_size) == 2) {
          uint64_t sz = (uint64_t)lbn_size;
          uint64_t ovr_sz = 0;
 -        if (gx_resolve_override(gx_lbn_filename(lbn), host, sizeof host, &ovr_sz))
-+        if (lang_resolve_lbn(lbn, host, sizeof host, &ovr_sz) ||
++        if (cutin_resolve_override(lbn, host, sizeof host, &ovr_sz, 0) ||
++            lang_resolve_lbn(lbn, host, sizeof host, &ovr_sz) ||
 +            gx_resolve_override(gx_lbn_filename(lbn), host, sizeof host, &ovr_sz))
              sz = ovr_sz;
          fill_io_stat(stat_addr, 0, sz, 0, 0, 0);
          psp_ret(0);
-@@ -467,7 +571,11 @@ static void hle_Getstat(void) {
+@@ -467,7 +606,11 @@ static void hle_Getstat(void) {
          const char *root = getenv("PSPRECOMP_FLASH0");
          if (root) snprintf(host, sizeof host, "%s/%s", root, guest + 8);
++    } else if (cutin_resolve_guest_path(guest, host, sizeof host, &dummy_sz)) {
++        /* use active cut-in override */
      } else {
 -        gx_resolve_override(gx_guest_filename(guest), host, sizeof host, &dummy_sz);
 +        const char *gx_name = gx_guest_filename(guest);

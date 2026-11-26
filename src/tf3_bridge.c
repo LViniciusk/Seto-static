@@ -102,6 +102,67 @@ static int g_duel_bonuses_translated;
 static int g_duel_finish_in_progress;
 static int g_gx_extra_mapped;
 
+static uint8_t g_lang_tf3_dlg_indx[8192];
+static uint8_t g_lang_tf3_dlg_text[65536];
+static const uint8_t *g_active_tf3_dlg_indx = g_tf3_dlg_indx;
+static uint32_t g_active_tf3_dlg_count = TF3_DLG_COUNT;
+static uint32_t g_active_tf3_dlg_text_size = (uint32_t)sizeof(g_tf3_dlg_text);
+
+static int load_lang_tf3_dlg(void) {
+    const char *env = getenv("SETO_LANG");
+    if (!env || !env[0]) return 0;
+    if ((env[0] == 'e' || env[0] == 'E') && (env[1] == 'n' || env[1] == 'N') && env[2] == '\0')
+        return 0;
+
+    char lang[64];
+    size_t li = 0;
+    for (; env[li] && li + 1 < sizeof(lang); li++) {
+        unsigned char c = (unsigned char)env[li];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        lang[li] = (char)c;
+    }
+    lang[li] = '\0';
+
+    const char *env_dir = getenv("SETO_LANG_DIR");
+    char dirs[3][1024];
+    int nd = 0;
+    if (env_dir && env_dir[0]) snprintf(dirs[nd++], sizeof(dirs[0]), "%s", env_dir);
+    snprintf(dirs[nd++], sizeof(dirs[0]), "build/lang/%s", lang);
+    snprintf(dirs[nd++], sizeof(dirs[0]), "lang/%s", lang);
+
+    for (int i = 0; i < nd; i++) {
+        char p_indx[1100], p_text[1100];
+        snprintf(p_indx, sizeof p_indx, "%s/tf3_dlg_indx.bin", dirs[i]);
+        snprintf(p_text, sizeof p_text, "%s/tf3_dlg_text.bin", dirs[i]);
+        FILE *fi = fopen(p_indx, "rb");
+        FILE *ft = fopen(p_text, "rb");
+        if (!fi || !ft) {
+            if (fi) fclose(fi);
+            if (ft) fclose(ft);
+            continue;
+        }
+        fseek(fi, 0, SEEK_END); long isz = ftell(fi); fseek(fi, 0, SEEK_SET);
+        fseek(ft, 0, SEEK_END); long tsz = ftell(ft); fseek(ft, 0, SEEK_SET);
+        if (isz >= 4 && (size_t)isz <= sizeof(g_lang_tf3_dlg_indx) &&
+            tsz > 0 && (size_t)tsz <= sizeof(g_lang_tf3_dlg_text) &&
+            fread(g_lang_tf3_dlg_indx, 1, (size_t)isz, fi) == (size_t)isz &&
+            fread(g_lang_tf3_dlg_text, 1, (size_t)tsz, ft) == (size_t)tsz) {
+            fclose(fi);
+            fclose(ft);
+            if (psp_mem_write_block(GX_TF3_DLG_TEXT_ADDR, g_lang_tf3_dlg_text, (uint32_t)tsz) == 0) {
+                g_active_tf3_dlg_indx = g_lang_tf3_dlg_indx;
+                g_active_tf3_dlg_count = (uint32_t)(isz / 4);
+                g_active_tf3_dlg_text_size = (uint32_t)tsz;
+                return 1;
+            }
+            return 0;
+        }
+        fclose(fi);
+        fclose(ft);
+    }
+    return 0;
+}
+
 void gx_runtime_init(void) {
     if (!g_gx_extra_mapped) {
         if (psp_mem_map_extra(GX_EXTRA_BASE, GX_EXTRA_SIZE) != 0) {
@@ -111,8 +172,10 @@ void gx_runtime_init(void) {
         g_gx_extra_mapped = 1;
     }
     /* Copy TF3 DLG_Text_E.bin once so 0xCB6030CF/0xE3C8F657/0x375A7F03 return real UTF-16LE strings. */
-    if (psp_mem_write_block(GX_TF3_DLG_TEXT_ADDR, g_tf3_dlg_text, (uint32_t)sizeof(g_tf3_dlg_text)) != 0) {
-        fprintf(stderr, "tf3_bridge: failed to populate TF3 DLG_Text_E\n");
+    if (!load_lang_tf3_dlg()) {
+        if (psp_mem_write_block(GX_TF3_DLG_TEXT_ADDR, g_tf3_dlg_text, (uint32_t)sizeof(g_tf3_dlg_text)) != 0) {
+            fprintf(stderr, "tf3_bridge: failed to populate TF3 DLG_Text_E\n");
+        }
     }
     /* Copy TF3 CARD_Name_E.bin so TF3-only cards (e.g. 0x18C9) also resolve UTF-16LE names. */
     if (psp_mem_write_block(GX_TF3_CARD_NAMES_ADDR, g_tf3_card_names, (uint32_t)sizeof(g_tf3_card_names)) != 0) {
@@ -174,14 +237,14 @@ void gx_cip_setup_cache(uint32_t s0) {
 }
 
 static uint32_t tf3_dlg_str_ptr(uint32_t dlg_id) {
-    if (dlg_id >= TF3_DLG_COUNT) {
+    if (dlg_id >= g_active_tf3_dlg_count) {
         return GX_EMPTY_WSTR_ADDR;
     }
-    uint32_t off = (uint32_t)g_tf3_dlg_indx[dlg_id * 4u] |
-                   ((uint32_t)g_tf3_dlg_indx[dlg_id * 4u + 1u] << 8) |
-                   ((uint32_t)g_tf3_dlg_indx[dlg_id * 4u + 2u] << 16) |
-                   ((uint32_t)g_tf3_dlg_indx[dlg_id * 4u + 3u] << 24);
-    if (off >= sizeof(g_tf3_dlg_text)) {
+    uint32_t off = (uint32_t)g_active_tf3_dlg_indx[dlg_id * 4u] |
+                   ((uint32_t)g_active_tf3_dlg_indx[dlg_id * 4u + 1u] << 8) |
+                   ((uint32_t)g_active_tf3_dlg_indx[dlg_id * 4u + 2u] << 16) |
+                   ((uint32_t)g_active_tf3_dlg_indx[dlg_id * 4u + 3u] << 24);
+    if (off >= g_active_tf3_dlg_text_size) {
         return GX_EMPTY_WSTR_ADDR;
     }
     return GX_TF3_DLG_TEXT_ADDR + off;

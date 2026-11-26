@@ -24,6 +24,7 @@
 #include <SDL2/SDL.h>
 #endif
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,6 +63,67 @@ typedef struct {
 static audio_ch_state g_aud[AUDIO_CHANNELS];
 static seto_mutex_t g_aud_cs;
 static int g_aud_cs_init;
+static atomic_int g_pre_save_vol_q15 = AUDIO_VOL_UNITY;
+static atomic_int g_host_voice_vol_q15 = AUDIO_VOL_UNITY;
+static atomic_int g_mixer_vol_applied = 0;
+static uint8_t g_saved_vol_levels[3] = { 12u, 12u, 12u };
+static uint8_t *g_voice_env;
+static uint32_t g_voice_env_len;
+static uint64_t g_voice_start_ms;
+
+static int voice_level_to_q15(uint32_t lv) {
+    if (lv > 15u) lv = 15u;
+    uint32_t vol7 = lv ? (lv * 8u + 7u) : 0u;
+    uint32_t q15 = (vol7 * (uint32_t)AUDIO_VOL_UNITY) / 127u;
+    return (int)(q15 > AUDIO_VOL_UNITY ? AUDIO_VOL_UNITY : q15);
+}
+
+int seto_jp_voice_enabled(void) {
+    const char *enabled = getenv("SETO_JP_VOICE");
+    return enabled && strcmp(enabled, "1") == 0;
+}
+
+uint32_t seto_startup_saved_vol(uint32_t ch, uint32_t fallback) {
+    atomic_store(&g_mixer_vol_applied, 1);
+    if (ch < 3u) {
+        if (ch == 2u) atomic_store(&g_host_voice_vol_q15, voice_level_to_q15(g_saved_vol_levels[2]));
+        return (uint32_t)g_saved_vol_levels[ch];
+    }
+    return fallback;
+}
+
+static int read_pre_save_vol_q15(void) {
+    g_saved_vol_levels[0] = 12u;
+    g_saved_vol_levels[1] = 12u;
+    g_saved_vol_levels[2] = 12u;
+    atomic_store(&g_host_voice_vol_q15, voice_level_to_q15(12u));
+    const char *root = psp_io_get_root();
+    if (!root || !root[0]) return AUDIO_VOL_UNITY;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/ms/PSP/SAVEDATA/ULUS101360001/DATA0", root);
+    FILE *f = fopen(path, "rb");
+    if (!f) return AUDIO_VOL_UNITY;
+    uint8_t buf[98];
+    size_t got = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if (got < sizeof buf) return AUDIO_VOL_UNITY;
+
+    /* DATA0 options block (GetSaveBase() + 92): [95]=BGM, [96]=SE, [97]=Voice (0..15, default 12).
+     * Sound mixer (0x08061540) converts level -> level ? (level * 8 + 7) : 0 (default 12 -> 103). */
+    uint8_t bgm = buf[95], se = buf[96], voice = buf[97];
+    if (bgm > 15u || se > 15u || voice > 15u) return AUDIO_VOL_UNITY;
+    g_saved_vol_levels[0] = bgm;
+    g_saved_vol_levels[1] = se;
+    g_saved_vol_levels[2] = voice;
+    atomic_store(&g_host_voice_vol_q15, voice_level_to_q15(voice));
+    uint32_t lv = (bgm == 0u && se > 0u) ? se : bgm;
+    uint32_t vol7 = lv ? ((uint32_t)lv * 8u + 7u) : 0u;
+    uint32_t q15 = (vol7 * (uint32_t)AUDIO_VOL_UNITY) / 103u;
+    if (q15 > AUDIO_VOL_UNITY) q15 = AUDIO_VOL_UNITY;
+    fprintf(stderr, "audio: startup pre-save volume q15=%u (DATA0 bgm=%u se=%u voice=%u)\n",
+            q15, (unsigned)bgm, (unsigned)se, (unsigned)voice);
+    return (int)q15;
+}
 
 static int audio_headless(void) {
     static int cached = -1;
@@ -118,6 +180,49 @@ static int audio_ensure_open(audio_ch_state *c) {
     c->next_hdr = 0;
     return 1;
 }
+
+static HWAVEOUT g_voice_hwo;
+static WAVEHDR  g_voice_hdr;
+static int16_t *g_voice_pcm;
+static int      g_voice_prepared;
+
+static int host_voice_ensure_open(void) {
+    if (audio_headless()) return 0;
+    if (g_voice_hwo) return 1;
+
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof wfx);
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 2;
+    wfx.nSamplesPerSec = 44100;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 4;
+    wfx.nAvgBytesPerSec = 44100u * 4u;
+
+    if (waveOutOpen(&g_voice_hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+        g_voice_hwo = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static void host_voice_close(void) {
+    if (g_voice_hwo) {
+        waveOutReset(g_voice_hwo);
+        if (g_voice_prepared)
+            waveOutUnprepareHeader(g_voice_hwo, &g_voice_hdr, sizeof(WAVEHDR));
+        waveOutClose(g_voice_hwo);
+        g_voice_hwo = NULL;
+    }
+    free(g_voice_pcm);
+    g_voice_pcm = NULL;
+    g_voice_prepared = 0;
+    memset(&g_voice_hdr, 0, sizeof g_voice_hdr);
+    free(g_voice_env);
+    g_voice_env = NULL;
+    g_voice_env_len = 0;
+    g_voice_start_ms = 0;
+}
 #else
 static int g_sdl_aud_init;
 
@@ -149,6 +254,39 @@ static int audio_ensure_open(audio_ch_state *c) {
     if (!c->dev) return 0;
     SDL_PauseAudioDevice(c->dev, 0);
     return 1;
+}
+
+static SDL_AudioDeviceID g_voice_dev;
+
+static int host_voice_ensure_open(void) {
+    if (audio_headless()) return 0;
+    if (g_voice_dev) return 1;
+    if (!g_sdl_aud_init) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return 0;
+        g_sdl_aud_init = 1;
+    }
+    SDL_AudioSpec want;
+    memset(&want, 0, sizeof want);
+    want.freq = 44100;
+    want.format = AUDIO_S16LSB;
+    want.channels = 2;
+    want.samples = 1024;
+    g_voice_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (!g_voice_dev) return 0;
+    SDL_PauseAudioDevice(g_voice_dev, 0);
+    return 1;
+}
+
+static void host_voice_close(void) {
+    if (g_voice_dev) {
+        SDL_ClearQueuedAudio(g_voice_dev);
+        SDL_CloseAudioDevice(g_voice_dev);
+        g_voice_dev = 0;
+    }
+    free(g_voice_env);
+    g_voice_env = NULL;
+    g_voice_env_len = 0;
+    g_voice_start_ms = 0;
 }
 #endif
 
@@ -241,6 +379,14 @@ static void audio_submit_pcm(int ch, uint32_t buf_addr, int32_t vl, int32_t vr, 
     }
     int16_t *dst = c->mix_buf;
 #endif
+
+    if (c->samples != 256u || !atomic_load(&g_mixer_vol_applied)) {
+        int scale = atomic_load(&g_pre_save_vol_q15);
+        if (scale != AUDIO_VOL_UNITY) {
+            vl = (vl * scale) >> 15;
+            vr = (vr * scale) >> 15;
+        }
+    }
 
     if (c->format == 0x10u) {
         for (uint32_t i = 0; i < samples; i++) {
@@ -369,10 +515,10 @@ static void hle_audio_blocking_panned(void)   { hle_audio_output_blocking(1); }
 
 #define WAVE_FORMAT_ATRAC3     0x0270u
 #define WAVE_FORMAT_ATRAC3PLUS 0xFFFEu
+#define ATRAC_OUTPUT_CHANNELS  2u
 
 typedef struct {
     int      used;
-    uint16_t channels;
     uint16_t bytes_per_frame;
     uint32_t samples_per_frame;
     uint32_t current_sample;
@@ -524,6 +670,125 @@ done_fmt:
     avio_context_free(&avio);
 }
 
+static uint32_t rd_le32_u8(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+void seto_voice_play_at3(const uint8_t *riff, uint32_t size) {
+    if (!g_aud_cs_init || !riff || size < 44u) return;
+    if (memcmp(riff, "RIFF", 4) != 0 || memcmp(riff + 8, "WAVE", 4) != 0) return;
+
+    uint32_t skip_samples = 0;
+    uint32_t pos = 12u;
+    while (pos + 8u <= size) {
+        const uint32_t cid = rd_le32_u8(riff + pos);
+        const uint32_t csz = rd_le32_u8(riff + pos + 4u);
+        const uint32_t avail = size - (pos + 8u);
+        const uint32_t len = csz < avail ? csz : avail;
+        if (cid == 0x74636166u && len >= 8u) {
+            skip_samples = rd_le32_u8(riff + pos + 12u);
+            break;
+        }
+        const uint64_t next = (uint64_t)pos + 8ull + (((uint64_t)csz + 1ull) & ~1ull);
+        if (next <= pos || next > size) break;
+        pos = (uint32_t)next;
+    }
+
+    int16_t *pcm = NULL;
+    uint32_t frames = 0;
+    decode_atrac_buffer(riff, size, skip_samples, ATRAC_OUTPUT_CHANNELS, &pcm, &frames);
+    if (!pcm || frames == 0u) {
+        free(pcm);
+        return;
+    }
+
+    const uint32_t env_step = 441u;
+    const uint32_t env_len = (frames + env_step - 1u) / env_step;
+    uint8_t *env = env_len ? (uint8_t *)malloc(env_len) : NULL;
+    if (env) {
+        for (uint32_t k = 0; k < env_len; k++) {
+            uint32_t f0 = k * env_step;
+            uint32_t f1 = f0 + env_step;
+            if (f1 > frames) f1 = frames;
+            int pk = 0;
+            for (uint32_t f = f0; f < f1; f++) {
+                int s = pcm[f * 2u];
+                if (s < 0) s = -s;
+                if (s > pk) pk = s;
+            }
+            int lv = (pk * 100) / 16384;
+            if (lv > 100) lv = 100;
+            env[k] = (uint8_t)lv;
+        }
+    }
+
+    const int32_t vvol = atomic_load(&g_host_voice_vol_q15);
+    const size_t total_i16 = (size_t)frames * ATRAC_OUTPUT_CHANNELS;
+    for (size_t i = 0; i < total_i16; i++) {
+        pcm[i] = clamp_s16(((int32_t)pcm[i] * vvol) >> 15);
+    }
+
+    seto_mutex_lock(&g_aud_cs);
+    if (!host_voice_ensure_open()) {
+        seto_mutex_unlock(&g_aud_cs);
+        free(env);
+        free(pcm);
+        return;
+    }
+    free(g_voice_env);
+    if (vvol > 0) {
+        g_voice_env = env;
+        g_voice_env_len = env ? env_len : 0u;
+        g_voice_start_ms = seto_ticks_ms();
+    } else {
+        free(env);
+        g_voice_env = NULL;
+        g_voice_env_len = 0u;
+        g_voice_start_ms = 0;
+    }
+#ifdef _WIN32
+    if (g_voice_prepared) {
+        waveOutReset(g_voice_hwo);
+        waveOutUnprepareHeader(g_voice_hwo, &g_voice_hdr, sizeof(WAVEHDR));
+        g_voice_prepared = 0;
+    }
+    free(g_voice_pcm);
+    g_voice_pcm = NULL;
+    if (vvol > 0) {
+        g_voice_pcm = pcm;
+        memset(&g_voice_hdr, 0, sizeof g_voice_hdr);
+        g_voice_hdr.lpData = (LPSTR)g_voice_pcm;
+        g_voice_hdr.dwBufferLength = frames * 4u;
+        if (waveOutPrepareHeader(g_voice_hwo, &g_voice_hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+            g_voice_prepared = 1;
+            waveOutWrite(g_voice_hwo, &g_voice_hdr, sizeof(WAVEHDR));
+        }
+    } else {
+        free(pcm);
+    }
+#else
+    SDL_ClearQueuedAudio(g_voice_dev);
+    if (vvol > 0) SDL_QueueAudio(g_voice_dev, pcm, frames * 4u);
+    free(pcm);
+#endif
+    seto_mutex_unlock(&g_aud_cs);
+}
+
+int seto_voice_lip_level(void) {
+    if (!g_aud_cs_init) return -1;
+    seto_mutex_lock(&g_aud_cs);
+    if (!g_voice_env || g_voice_env_len == 0u) {
+        seto_mutex_unlock(&g_aud_cs);
+        return -1;
+    }
+    uint64_t elapsed_ms = seto_ticks_ms() - g_voice_start_ms;
+    uint64_t idx = elapsed_ms / 10ull;
+    int lv = (idx < (uint64_t)g_voice_env_len) ? (int)g_voice_env[idx] : -1;
+    seto_mutex_unlock(&g_aud_cs);
+    return lv;
+}
+
 static atrac_dec_slot *atrac_slot_get(int id) {
     if (id < 0 || id >= MAX_ATRAC_IDS || !g_atrac[id].used) return NULL;
     return &g_atrac[id];
@@ -553,7 +818,7 @@ static void hle_atrac_set_data_and_get_id(void) {
     }
 
     int have_fmt = 0;
-    uint16_t channels = 2, bpf = 0;
+    uint16_t bpf = 0;
     uint32_t spf = 0, fact_samples = 0, fact_offset = 0, data_size = 0;
     int32_t loop_start = -1, loop_end = -1;
 
@@ -567,8 +832,6 @@ static void hle_atrac_set_data_and_get_id(void) {
 
         if (cid == 0x20746D66u && len >= 16u) {
             const uint16_t tag = psp_read16(pay + 0);
-            channels = psp_read16(pay + 2);
-            if (channels == 0 || channels > 2) channels = 2;
             bpf = psp_read16(pay + 12);
             if (tag == WAVE_FORMAT_ATRAC3) { spf = 1024u; have_fmt = 1; }
             else if (tag == WAVE_FORMAT_ATRAC3PLUS) { spf = 2048u; have_fmt = 1; }
@@ -615,7 +878,6 @@ static void hle_atrac_set_data_and_get_id(void) {
     atrac_dec_slot *s = &g_atrac[id];
     memset(s, 0, sizeof *s);
     s->used = 1;
-    s->channels = channels;
     s->bytes_per_frame = bpf;
     s->samples_per_frame = spf;
     s->current_sample = 0;
@@ -625,8 +887,9 @@ static void hle_atrac_set_data_and_get_id(void) {
 
     uint8_t *raw = (uint8_t *)malloc(size);
     if (raw) {
+        /* sceAtracSetDataAndGetID returns stereo PCM, including for mono input. */
         if (psp_mem_read_block(raw, buf, size) == 0)
-            decode_atrac_buffer(raw, size, fact_offset, channels, &s->pcm, &s->pcm_samples);
+            decode_atrac_buffer(raw, size, fact_offset, ATRAC_OUTPUT_CHANNELS, &s->pcm, &s->pcm_samples);
         free(raw);
     }
     psp_ret((uint32_t)id);
@@ -709,13 +972,14 @@ static void hle_atrac_decode_data(void) {
     uint32_t n = s->samples_per_frame < avail ? s->samples_per_frame : avail;
 
     if (out_buf && n > 0) {
-        uint32_t bytes = n * s->channels * 2u;
+        const uint32_t frame_bytes = ATRAC_OUTPUT_CHANNELS * sizeof(int16_t);
+        uint32_t bytes = n * frame_bytes;
         uint32_t copied = 0;
         if (s->pcm && s->current_sample < s->pcm_samples) {
             uint32_t have = s->pcm_samples - s->current_sample;
             if (have > n) have = n;
-            uint32_t cbytes = have * s->channels * 2u;
-            psp_mem_write_block(out_buf, s->pcm + (size_t)s->current_sample * s->channels, cbytes);
+            uint32_t cbytes = have * frame_bytes;
+            psp_mem_write_block(out_buf, s->pcm + (size_t)s->current_sample * ATRAC_OUTPUT_CHANNELS, cbytes);
             copied = cbytes;
         }
         for (uint32_t i = copied; i < bytes; i++) psp_write8(out_buf + i, 0);
@@ -1457,6 +1721,8 @@ void seto_multimedia_register(void) {
         seto_mutex_init(&g_aud_cs);
         g_aud_cs_init = 1;
     }
+    atomic_store(&g_mixer_vol_applied, 0);
+    atomic_store(&g_pre_save_vol_q15, read_pre_save_vol_q15());
 
     static const struct {
         uint32_t nid;
@@ -1528,6 +1794,7 @@ void seto_multimedia_register(void) {
 void seto_multimedia_shutdown(void) {
     if (g_aud_cs_init) {
         seto_mutex_lock(&g_aud_cs);
+        host_voice_close();
         for (int i = 0; i < AUDIO_CHANNELS; i++) {
             audio_close_ch(&g_aud[i]);
             g_aud[i].reserved = 0;

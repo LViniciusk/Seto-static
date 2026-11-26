@@ -599,4 +599,364 @@ patch_exact(
     "EBOOT 0x0805014C gx_cip_tbl_addr",
 )
 
+print("\n=== 7. TF3 Stage-1 Yubel Free Duel & Cut-in hooks ===")
+patch_exact(
+    "build/reloc/tagforce/tagforce_funcs_047.c",
+    """L_0803CF28: PSP_MARK(0x0803CF28u);
+    /* 0803CF28  addiu      $sp, $sp, -48 */""",
+    """L_0803CF28: PSP_MARK(0x0803CF28u);
+    { extern uint32_t gx_char_name_override(uint32_t); uint32_t _cn = gx_char_name_override(r_a1); if (_cn) { r_v0 = _cn; if (psp_ra_is_jump(r_ra)) { psp_dispatch(r_ra); return; } PSP_SP_CHECK(0x0803CF28u); return; } }
+    /* 0803CF28  addiu      $sp, $sp, -48 */""",
+    "EBOOT 0x0803CF28 gx_char_name_override",
+)
+patch_exact(
+    "build/reloc/tagforce/tagforce_funcs_047.c",
+    """L_0803D1F0: PSP_MARK(0x0803D1F0u);
+    /* 0803D1F0  addiu      $sp, $sp, -16 */""",
+    """L_0803D1F0: PSP_MARK(0x0803D1F0u);
+    { extern uint32_t gx_char_unlock_override(uint32_t); uint32_t _cu = gx_char_unlock_override(r_a0); if (_cu) { r_v0 = _cu; if (psp_ra_is_jump(r_ra)) { psp_dispatch(r_ra); return; } PSP_SP_CHECK(0x0803D1F0u); return; } }
+    /* 0803D1F0  addiu      $sp, $sp, -16 */""",
+    "EBOOT 0x0803D1F0 gx_char_unlock_override",
+)
+patch_exact(
+    "build/reloc/tagforce/tagforce_funcs_047.c",
+    """L_0803D4C0: PSP_MARK(0x0803D4C0u);
+    /* 0803D4C0  addiu      $sp, $sp, -16 */""",
+    """L_0803D4C0: PSP_MARK(0x0803D4C0u);
+    { extern uint32_t gx_recipe_save_override(uint32_t); uint32_t _rs = gx_recipe_save_override(r_a0); if (_rs) { r_v0 = _rs; if (psp_ra_is_jump(r_ra)) { psp_dispatch(r_ra); return; } PSP_SP_CHECK(0x0803D4C0u); return; } }
+    /* 0803D4C0  addiu      $sp, $sp, -16 */""",
+    "EBOOT 0x0803D4C0 gx_recipe_save_override",
+)
+patch_exact(
+    "build/reloc/tagforce/tagforce_funcs_053.c",
+    """L_080488F8: PSP_MARK(0x080488F8u);
+    /* 080488F8  addiu      $sp, $sp, -64 */""",
+    """L_080488F8: PSP_MARK(0x080488F8u);
+    { extern uint32_t gx_recipe_name_override(uint32_t); uint32_t _rn = gx_recipe_name_override(r_a0); if (_rn) { r_v0 = _rn; if (psp_ra_is_jump(r_ra)) { psp_dispatch(r_ra); return; } PSP_SP_CHECK(0x080488F8u); return; } }
+    /* 080488F8  addiu      $sp, $sp, -64 */""",
+    "EBOOT 0x080488F8 gx_recipe_name_override",
+)
+patch_exact(
+    "build/reloc/tagforce/tagforce_funcs_053.c",
+    """L_08048A18: PSP_MARK(0x08048A18u);
+    /* 08048A18  beql       $v0, $zero, 0x08048AFC */
+    if (r_v0 == r_zero) {""",
+    """L_08048A18: PSP_MARK(0x08048A18u);
+    { extern uint32_t gx_recipe_ydc_override(uint32_t); uint32_t _ry = gx_recipe_ydc_override(r_s1); if (_ry) r_v0 = _ry; }
+    /* 08048A18  beql       $v0, $zero, 0x08048AFC */
+    if (r_v0 == r_zero) {""",
+    "EBOOT 0x08048A18 gx_recipe_ydc_override",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_000.c",
+    """L_03000F04: PSP_MARK(0x03000F04u);
+    /* 03000F04  lw         $a0, 0($s4) */
+    r_a0 = psp_read32(r_s4 + 0);
+    /* 03000F08  addu       $s3, $v0, $zero */
+    r_s3 = r_v0 + r_zero;""",
+    """L_03000F04: PSP_MARK(0x03000F04u);
+    /* 03000F04  lw         $a0, 0($s4) */
+    r_a0 = psp_read32(r_s4 + 0);
+    { extern uint32_t gx_duel_cutin_override(uint32_t, uint32_t); r_v0 = gx_duel_cutin_override(r_a0, r_v0); }
+    /* 03000F08  addu       $s3, $v0, $zero */
+    r_s3 = r_v0 + r_zero;""",
+    "duel-draw 0x03000F04 gx_duel_cutin_override",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_000.c",
+    """L_03000F14: PSP_MARK(0x03000F14u);
+    /* 03000F14  bltzl      $v0, 0x03000F28 */
+    if ((int32_t)r_v0 < 0) {""",
+    """L_03000F14: PSP_MARK(0x03000F14u);
+    { extern int gx_char_is_custom_named(uint32_t); if (gx_char_is_custom_named(psp_read32(r_s4 + 0))) r_v0 = 0xFFFFFFFFu; }
+    /* 03000F14  bltzl      $v0, 0x03000F28 */
+    if ((int32_t)r_v0 < 0) {""",
+    "duel-draw 0x03000F14 gx_char_is_custom_named",
+)
+
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_imports.c",
+    "void psp_import_0306926C(void) { PSP_ENTER(0x0306926Cu); psp_hle_call(0x1EDFA6C8u); }",
+    "void psp_import_0306926C(void) { PSP_ENTER(0x0306926Cu); { extern int gx_char_is_custom_named(uint32_t); if (gx_char_is_custom_named(r_a0)) { r_v0 = 0xFFFFFFFFu; return; } } psp_hle_call(0x1EDFA6C8u); }",
+    "duel-draw psp_import_0306926C gx_char_is_custom_named",
+)
+controller_path = "build/reloc/duel-draw/dueldraw_funcs_035.c"
+controller_hook = "    { extern int gx_char_is_custom_named(uint32_t); if (gx_char_is_custom_named(r_a0)) r_a0 = "
+controller_entry = "L_03049C84: PSP_MARK(0x03049C84u);\n"
+controller_prologue = "    /* 03049C84  addiu      $sp, $sp, -32 */"
+with open(os.path.join(ROOT, controller_path), encoding="utf-8") as controller_file:
+    controller_text = controller_file.read()
+for slot in (0, 2):
+    old_controller = controller_entry + controller_hook + f"{slot}u; }}\n" + controller_prologue
+    if old_controller in controller_text:
+        patch_exact(
+            controller_path, old_controller, controller_entry + controller_prologue,
+            f"duel-draw 0x03049C84 remove Yubel redirect to slot {slot}",
+        )
+patch_exact(
+    controller_path,
+    """L_030498E0: PSP_MARK(0x030498E0u);
+    /* 030498E0  jal        0x0300F554 */""",
+    """L_030498E0: PSP_MARK(0x030498E0u);
+    { extern void gx_yubel_init_controller(uint32_t); gx_yubel_init_controller(r_sp + 44u); }
+    /* 030498E0  jal        0x0300F554 */""",
+    "duel-draw 0x030498E0 initialize Yubel's controller with shared cut-in callbacks",
+)
+patch_exact(
+    "build/reloc/duel-mgr/duelmgr_funcs_001.c",
+    """L_02202608: PSP_MARK(0x02202608u);
+    /* 02202608  sltiu      $at, $v0, 6 */
+    r_at = psp_sltu(r_v0, (uint32_t)6);""",
+    """L_02202608: PSP_MARK(0x02202608u);
+    /* Yubel reuses ID 137, which TF1 excludes from duel cut-ins. */
+    { extern int gx_char_is_custom_named(uint32_t); r_at = !gx_char_is_custom_named(r_a0) && psp_sltu(r_v0, 6); }""",
+    "duel-mgr 0x02202608 enable Yubel cut-ins",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_022.c",
+    """L_03024B2C: PSP_MARK(0x03024B2Cu);
+    /* 03024B2C  bne        $s2, $zero, 0x03024B44 */""",
+    """L_03024B2C:
+    PSP_MARK(0x03024B2Cu);
+    /* With no voice sample, use Yubel's cut-in action to select a subtitle. */
+    if (r_s2 == 0u) {
+        extern uint32_t gx_yubel_subtitle(uint32_t);
+        uint32_t line = gx_yubel_subtitle(r_s0);
+        if (line) { r_s1 = line; goto show_subtitle; }
+    }
+    /* 03024B2C  bne        $s2, $zero, 0x03024B44 */""",
+    "duel-draw 0x03024B2C Yubel subtitles without voice",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_022.c",
+    "      if (_c) goto L_03024B88; }\n    /* 03024B74  jal        0x030549F0 */",
+    "      if (_c) goto L_03024B88; }\nshow_subtitle:\n    /* 03024B74  jal        0x030549F0 */",
+    "duel-draw 0x03024B74 subtitle display",
+)
+patch_exact(
+    "build/reloc/tagforce/tagforce_funcs_045.c",
+    """L_0803A564: PSP_MARK(0x0803A564u);
+    /* 0803A564  addu       $a0, $zero, $zero */
+    r_a0 = r_zero + r_zero;
+    /* 0803A568  jal        0x08061518 */
+    /* 0803A56C  addiu      $a1, $zero, 12 */
+    r_a1 = r_zero + 12;
+    r_ra = 0x0803A570u;
+    PSP_CALL_BEGIN(0x0803A570u);
+    { uint32_t _spc = r_sp; psp_func_08061518(); PSP_SP_CALL(0x08061518u, _spc, r_sp); }
+    PSP_CALL_END(0x0803A570u);
+L_0803A570: PSP_MARK(0x0803A570u);
+    /* 0803A570  addiu      $a0, $zero, 1 */
+    r_a0 = r_zero + 1;
+    /* 0803A574  jal        0x08061518 */
+    /* 0803A578  addiu      $a1, $zero, 12 */
+    r_a1 = r_zero + 12;
+    r_ra = 0x0803A57Cu;
+    PSP_CALL_BEGIN(0x0803A57Cu);
+    { uint32_t _spc = r_sp; psp_func_08061518(); PSP_SP_CALL(0x08061518u, _spc, r_sp); }
+    PSP_CALL_END(0x0803A57Cu);
+L_0803A57C: PSP_MARK(0x0803A57Cu);
+    /* 0803A57C  addiu      $a0, $zero, 2 */
+    r_a0 = r_zero + 2;
+    /* 0803A580  jal        0x08061518 */
+    /* 0803A584  addiu      $a1, $zero, 12 */
+    r_a1 = r_zero + 12;""",
+    """L_0803A564: PSP_MARK(0x0803A564u);
+    /* 0803A564  addu       $a0, $zero, $zero */
+    r_a0 = r_zero + r_zero;
+    /* 0803A568  jal        0x08061518 */
+    /* 0803A56C  addiu      $a1, $zero, 12 */
+    { extern uint32_t seto_startup_saved_vol(uint32_t, uint32_t); r_a1 = seto_startup_saved_vol(r_a0, 12u); }
+    r_ra = 0x0803A570u;
+    PSP_CALL_BEGIN(0x0803A570u);
+    { uint32_t _spc = r_sp; psp_func_08061518(); PSP_SP_CALL(0x08061518u, _spc, r_sp); }
+    PSP_CALL_END(0x0803A570u);
+L_0803A570: PSP_MARK(0x0803A570u);
+    /* 0803A570  addiu      $a0, $zero, 1 */
+    r_a0 = r_zero + 1;
+    /* 0803A574  jal        0x08061518 */
+    /* 0803A578  addiu      $a1, $zero, 12 */
+    { extern uint32_t seto_startup_saved_vol(uint32_t, uint32_t); r_a1 = seto_startup_saved_vol(r_a0, 12u); }
+    r_ra = 0x0803A57Cu;
+    PSP_CALL_BEGIN(0x0803A57Cu);
+    { uint32_t _spc = r_sp; psp_func_08061518(); PSP_SP_CALL(0x08061518u, _spc, r_sp); }
+    PSP_CALL_END(0x0803A57Cu);
+L_0803A57C: PSP_MARK(0x0803A57Cu);
+    /* 0803A57C  addiu      $a0, $zero, 2 */
+    r_a0 = r_zero + 2;
+    /* 0803A580  jal        0x08061518 */
+    /* 0803A584  addiu      $a1, $zero, 12 */
+    { extern uint32_t seto_startup_saved_vol(uint32_t, uint32_t); r_a1 = seto_startup_saved_vol(r_a0, 12u); }""",
+    "EBOOT 0x0803A564..0x0803A57C seto_startup_saved_vol",
+)
+
+# ULUS-10136 leaves the Japanese audio banks on disc and gates playback on language.
+for corpus, file, address, target, condition in [
+    ("tagforce", "tagforce_funcs_069.c", "0806159C", "080615BC", "r_v0 != r_zero && !seto_jp_voice_enabled()"),
+    ("title", "title_funcs_005.c", "00647130", "0064715C", "seto_jp_voice_enabled() ? (int32_t)r_v0 < 0 : r_v0 != r_zero"),
+    ("shop", "shop_funcs_001.c", "03604950", "03604ABC", "r_v0 != r_zero && !seto_jp_voice_enabled()"),
+]:
+    anchor = (f"L_{address}: PSP_MARK(0x{address}u);\n"
+              f"    /* {address}  bnel       $v0, $zero, 0x{target} */\n")
+    patch_exact(
+        f"build/reloc/{corpus}/{file}", anchor + "    if (r_v0 != r_zero) {",
+        anchor + f"    extern int seto_jp_voice_enabled(void);\n    if ({condition}) {{",
+        f"{corpus} 0x{address} Japanese voices",
+    )
+
+# Trace the translated call sites, leaving the original guest register values intact.
+for corpus, address, statement in [
+    ("000", "030010D8", 'if (r_a0 == 137u) gx_yubel_trace("cutin lookup costume=%u from=%08x ehp=%08x", r_a1, r_ra, r_v0);'),
+    ("001", "03001930", 'if (psp_read32(r_s0) == 137u) gx_yubel_trace("RelocEhp ehp=%08x return=%08x", psp_read32(r_s0 + 8), r_v0);'),
+    ("035", "03049868", 'gx_yubel_trace("model setup player=%u id=%u costume=%u", r_a0, r_a1, r_a2);'),
+    ("035", "030498B8", 'if (r_s1 == 137u) gx_yubel_trace("controller costume=%u function=%08x", r_s0, r_v0);'),
+    ("035", "03049C2C", 'if (r_s2 == 137u) gx_yubel_trace("HUD costume=%u image=%08x", r_s1, r_v0);'),
+    ("014", "03015AC4", 'gx_yubel_trace("cut-in dispatch player=%u action=%d", r_a0, (int32_t)r_a1);'),
+    ("009", "0300F6BC", 'if (psp_read32(r_s5) == 137u) gx_yubel_trace("model resource costume=%u ehp=%08x", psp_read32(r_s5 + 4), r_v0);'),
+    ("009", "0300F7E4", 'if (psp_read32(r_s5) == 137u) gx_yubel_trace("CreateTmsModel tms=%08x animation_table=%08x model=%08x", r_s3, r_s6, r_v0);'),
+    ("009", "0300FAB8", 'if (r_a0) gx_yubel_trace("animation request id=%u action=%d selector=%08x model=%08x", psp_read32(r_a0), (int32_t)r_a1, psp_read32(r_a0 + 0x20), psp_read32(r_a0 + 0x38));'),
+    ("009", "0300FB1C", 'gx_yubel_trace("animation selection id=%u action=%d slot=%d", psp_read32(r_s2), (int32_t)r_s1, (int32_t)r_v0);'),
+    ("009", "0300FBB8", 'if (psp_read32(r_s2) == 137u) gx_yubel_trace("initial animation tmt=%08x model=%08x loaded=%08x", r_s3, psp_read32(r_s2 + 0x38), r_v0);'),
+]:
+    anchor = f"L_{address}: PSP_MARK(0x{address}u);\n"
+    patch_exact(
+        f"build/reloc/duel-draw/dueldraw_funcs_{corpus}.c", anchor,
+        f"L_{address}:\n    PSP_MARK(0x{address}u);\n"
+        f"    {{ extern void gx_yubel_trace(const char *, ...); {statement} }}\n",
+        f"Yubel trace {address}",
+    )
+
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_000.c",
+    "L_03000F50: PSP_MARK(0x03000F50u);\n",
+    """L_03000F50:
+    PSP_MARK(0x03000F50u);
+    {
+        extern void gx_yubel_trace_request(uint32_t, uint32_t);
+        gx_yubel_trace_request(r_s4, r_s3);
+    }
+""",
+    "Yubel trace cutin request",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_001.c",
+    "L_03001908: PSP_MARK(0x03001908u);\n",
+    """L_03001908: {
+        extern void gx_yubel_trace_loaded(uint32_t, int32_t);
+        gx_yubel_trace_loaded(r_a0, (int32_t)r_a1);
+    }
+    PSP_MARK(0x03001908u);
+""",
+    "Yubel trace AsyncLoad callback",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_imports.c",
+    "void psp_import_030688B4(void) { PSP_ENTER(0x030688B4u); psp_hle_call(0xC6C15111u); }",
+    """void psp_import_030688B4(void) {
+    extern void gx_yubel_trace_search(uint32_t, uint32_t, uint32_t, uint32_t);
+    const uint32_t ehp = r_a0, name = r_a1, caller = r_ra;
+    PSP_ENTER(0x030688B4u);
+    psp_hle_call(0xC6C15111u);
+    gx_yubel_trace_search(ehp, name, r_v0, caller);
+}""",
+    "Yubel trace SearchEhp",
+)
+patch_exact(
+    "build/deps/psprecomp/src/hle/iofilemgr.c",
+    "    /* PSPRECOMP_TRACE_IO=1 names every open and whether it worked.",
+    """    if (getenv("SETO_YUBEL_TRACE") &&
+        (strstr(guest, "sce_lbn0x42a60_") || strstr(guest, "cutin_abdos01.ehp") ||
+         strstr(host, "cutin_yuberu01.ehp")))
+        fprintf(stderr, "[yubel] io %s -> %s (%s, %llu B)\\n", guest, host,
+                f ? "ok" : "failed", (unsigned long long)(lbn_end - lbn_start));
+    /* The general I/O trace names every open and whether it worked.""",
+    "Yubel trace donor VFS open",
+)
+
+draw_voice_path = "build/reloc/duel-draw/dueldraw_funcs_072.c"
+voice_anchor = """      if (_c) { psp_func_0306127C(); return; } }
+    /* 03061200  lw         $v1, 160($s4) */"""
+old_voice_hook = """      if (_c) { psp_func_0306127C(); return; } }
+    { extern void gx_yubel_on_cutin_frame(uint32_t, uint32_t, uint32_t); gx_yubel_on_cutin_frame(r_s4, r_s1, r_s2); }
+    /* 03061200  lw         $v1, 160($s4) */"""
+with open(os.path.join(ROOT, draw_voice_path), encoding="utf-8") as draw:
+    voice_before = old_voice_hook if old_voice_hook in draw.read() else voice_anchor
+patch_exact(
+    draw_voice_path, voice_before,
+    """      if (_c) { psp_func_0306127C(); return; } }
+    {
+        extern int gx_yubel_on_cutin_frame(uint32_t, uint32_t);
+        if (gx_yubel_on_cutin_frame(r_s4, r_s2)) { psp_func_0306127C(); return; }
+    }
+    /* 03061200  lw         $v1, 160($s4) */""",
+    "duel-draw 0x03061200 gx_yubel_on_cutin_frame",
+)
+
+draw_lip_path = "build/reloc/duel-draw/dueldraw_funcs_009.c"
+patch_exact(
+    draw_lip_path,
+    """L_03010704: PSP_MARK(0x03010704u);
+    if (r_v0 == r_zero) {
+        extern int gx_yubel_lip_level(uint32_t);
+        int _lv = gx_yubel_lip_level(r_s1);
+        if (_lv >= 0) { r_v0 = (uint32_t)_lv; goto L_03010718; }
+    }
+    /* 03010704  addu       $a0, $v0, $zero */""",
+    """L_03010704: PSP_MARK(0x03010704u);
+    /* 03010704  addu       $a0, $v0, $zero */""",
+    "duel-draw 0x03010704 restore native voice-level query",
+)
+patch_exact(
+    draw_lip_path,
+    """        goto L_030107AC;
+    }
+    /* 030106B0  lw         $a0, 0($s1) */
+    r_a0 = psp_read32(r_s1 + 0);""",
+    """        goto L_030107AC;
+    }
+    {
+        extern int gx_yubel_lip_level(uint32_t);
+        int level = gx_yubel_lip_level(r_s1);
+        if (level >= 0) { r_v0 = (uint32_t)level; goto L_03010718; }
+    }
+    /* 030106B0  lw         $a0, 0($s1) */
+    r_a0 = psp_read32(r_s1 + 0);""",
+    "duel-draw 0x030106B0 use Yubel host voice level before native voice checks",
+)
+patch_exact(
+    "build/reloc/duel-draw/dueldraw_funcs_022.c",
+    """L_03024578: PSP_MARK(0x03024578u);
+    {
+        extern uint32_t gx_yubel_mouth_joint(uint32_t, uint32_t, uint32_t);
+        r_v0 = gx_yubel_mouth_joint(r_s3, psp_read32(r_s4), r_v0);
+    }
+    /* 03024578  bnel       $s0, $v0, 0x030245A0 */""",
+    """L_03024578: PSP_MARK(0x03024578u);
+    /* 03024578  bnel       $s0, $v0, 0x030245A0 */""",
+    "duel-draw 0x03024578 restore lookup through the controller",
+)
+
+for address, offset, decl, call in [
+    ("03010118", 36, "int gx_yubel_joint_override(uint32_t, uint32_t)", "gx_yubel_joint_override(r_a0, r_a1)"),
+    ("03010124", 40, "int gx_yubel_effect_override(uint32_t, uint32_t, uint32_t, uint32_t)",
+     "gx_yubel_effect_override(r_a0, r_a1, r_a2, r_a3)"),
+]:
+    label = f"L_{address}: PSP_MARK(0x{address}u);\n"
+    instruction = f"    /* {address}  lw         $v0, {offset}($a0) */"
+    patch_exact(
+        draw_lip_path, label + instruction,
+        label + f"""    {{
+        extern {decl};
+        int result = {call};
+        if (result >= 0) {{
+            r_v0 = (uint32_t)result;
+            if (psp_ra_is_jump(r_ra)) {{ psp_dispatch(r_ra); return; }}
+            PSP_SP_CHECK(0x{address}u);
+            return;
+        }}
+    }}
+""" + instruction,
+        f"duel-draw 0x{address} Yubel controller callback",
+    )
+
 print("All Phase C patches applied cleanly.")

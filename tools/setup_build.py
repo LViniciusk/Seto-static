@@ -426,6 +426,10 @@ def build_gx_data_and_patch(tf1_iso, tf3_iso):
         "--tf1-iso", tf1_iso, "--tf3-iso", tf3_iso, "--out-dir", GX_DATA_DIR,
     ])
     run([
+        sys.executable, os.path.join(ROOT, "tools", "build_tf3_chars.py"),
+        "--tf1-iso", tf1_iso, "--tf3-iso", tf3_iso, "--gx-data-dir", GX_DATA_DIR,
+    ])
+    run([
         sys.executable, os.path.join(ROOT, "tools", "gen_arch_tables.py"),
         "--tf3-iso", tf3_iso,
         "--tf3-boot", os.path.join(GX_DATA_DIR, "tf3_BOOT.BIN"),

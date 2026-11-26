@@ -78,23 +78,26 @@ def build_ptbr_cardinfo(gx_data_dir, cards_data, out_dir):
         en_nm = gx.read_utf16_at(gx_name_buf, en_no)
         en_ds = gx.read_utf16_at(gx_desc_buf, en_do)
 
+        tf3_kid = tf1_to_tf3[tf1_kid] if tf1_kid < len(tf1_to_tf3) else 0
+        p3 = tf3_cards.get(str(tf3_kid)) if tf3_kid else None
+
         pair = None
         if cid < 2480:
-            pair = tf1_cards.get(str(cid))
-            if pair is not None:
+            p1 = tf1_cards.get(str(cid))
+            if p1 is not None and p1[0].strip():
+                pair = p1
                 ptbr_tf1_hits += 1
-        else:
-            tf3_kid = tf1_to_tf3[tf1_kid] if tf1_kid < len(tf1_to_tf3) else 0
-            if tf3_kid:
-                pair = tf3_cards.get(str(tf3_kid))
-            if pair is not None:
-                ptbr_tf3_hits += 1
+        if pair is None and p3 is not None and p3[0].strip():
+            pair = p3
+            ptbr_tf3_hits += 1
 
         if pair is None:
             nm, ds = en_nm, en_ds
             fallbacks += 1
         else:
             nm, ds = pair[0], pair[1]
+            if not ds.strip() and en_ds.strip():
+                ds = p3[1] if (p3 is not None and p3[1].strip()) else en_ds
 
         noff = len(name_blob)
         doff = len(desc_blob)
@@ -178,6 +181,20 @@ def build_other_ehps(tf1_iso, gx_data_dir, zip_path, out_dir):
     return built
 
 
+def write_tf3_dlg_files(cards_data, out_dir):
+    if "tf3_dlg_indx_b64" not in cards_data or "tf3_dlg_text_b64" not in cards_data:
+        return 0, 0
+    indx_bytes = base64.b64decode(cards_data["tf3_dlg_indx_b64"])
+    text_bytes = base64.b64decode(cards_data["tf3_dlg_text_b64"])
+    if len(text_bytes) > 0x10000:
+        raise RuntimeError(f"tf3_dlg_text.bin ({len(text_bytes)} B) exceeds 64 KB window!")
+    with open(os.path.join(out_dir, "tf3_dlg_indx.bin"), "wb") as f:
+        f.write(indx_bytes)
+    with open(os.path.join(out_dir, "tf3_dlg_text.bin"), "wb") as f:
+        f.write(text_bytes)
+    return len(indx_bytes) // 4, len(text_bytes)
+
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
@@ -196,6 +213,7 @@ def main():
     ci_sz, total_cards, tf1_hits, tf3_hits, fallbacks = build_ptbr_cardinfo(
         args.gx_data_dir, cards_data, args.out_dir
     )
+    dlg_cnt, dlg_sz = write_tf3_dlg_files(cards_data, args.out_dir)
     zip_path = os.path.join(args.lang_dir, "ehp_text_overrides.zip")
     n_ehps = build_other_ehps(args.tf1_iso, args.gx_data_dir, zip_path, args.out_dir)
 
@@ -203,7 +221,7 @@ def main():
         f"Built PT-BR VFS in {args.out_dir}: "
         f"cardinfo={ci_sz:,}B/{0x200000:,}B "
         f"(total={total_cards}, tf1_ptbr={tf1_hits}, tf3_ptbr={tf3_hits}, fallback={fallbacks}), "
-        f"+{n_ehps} EHP files"
+        f"tf3_dlg={dlg_cnt} ({dlg_sz:,}B), +{n_ehps} EHP files"
     )
 
 

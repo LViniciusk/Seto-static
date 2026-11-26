@@ -2411,6 +2411,12 @@ static void on_entry(uint32_t addr) {
 }
 
 int main(int argc, char **argv) {
+    if (getenv("SETO_YUBEL_TRACE")) {
+        if (!freopen("build/yubel-trace.log", "w", stderr))
+            return 1;
+        setvbuf(stderr, NULL, _IONBF, 0);
+        fprintf(stderr, "[yubel] trace enabled\n");
+    }
     const char *elf = argc > 1 ? argv[1] : "private/ULUS10136_EBOOT.elf";
     const char *iso = argc > 2 ? argv[2] : "private/TF1.iso";
     const char *font = argc > 3 ? argv[3] : NULL;

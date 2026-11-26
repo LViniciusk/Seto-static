@@ -1,7 +1,7 @@
 ﻿# Seto-static launcher: Setup (clone/extract/build) and Play modes.
 # Run with: powershell -ExecutionPolicy Bypass -File launcher.ps1
 # Headless check: powershell -ExecutionPolicy Bypass -File launcher.ps1 -DryRun
-param([switch]$DryRun, [int]$WatchPid = 0, [switch]$Setup)
+param([switch]$DryRun, [int]$WatchPid = 0, [switch]$Setup, [switch]$TraceYubel)
 
 # Hidden helper: watch the game window and terminate the process after closing.
 # The game itself is launched without a console or log files.
@@ -101,6 +101,7 @@ $defaults = [ordered]@{
     post_filter  = '0'
     present      = 'ged'
     lang         = 'en'
+    jp_voice     = '0'
     iso          = ''
     tf3_iso      = ''
     eboot        = 'build/reloc/elf/eboot-reloc.elf'
@@ -345,6 +346,12 @@ function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
         Remove-Item ("Env:" + $e.Name) -ErrorAction SilentlyContinue
     }
     $env:PSPRECOMP_FLASH0 = $flash0
+    if ($TraceYubel -or (Test-Path -LiteralPath (Join-Path $repoRoot 'build/yubel-trace.on') -PathType Leaf)) {
+        $env:SETO_YUBEL_TRACE = '1'
+    }
+    if ($cfg.jp_voice -eq '1') {
+        $env:SETO_JP_VOICE = '1'
+    }
     $env:SETO_MANUAL = '1'
     $env:SETO_HOLD_WINDOW = '1'
     $env:SETO_SCALE = [string]$cfg.scale
@@ -391,7 +398,7 @@ function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
     if ($DryRun) {
         Write-Output "exe: $exe"
         Write-Output "args: $gameArgs"
-        Write-Output "env: SETO_MANUAL=1 SETO_HOLD_WINDOW=1 SETO_SCALE=$($cfg.scale) SETO_FILTER=$($cfg.filter) SETO_RENDER_SCALE=$($cfg.render_scale) SETO_MSAA=$($cfg.msaa) SETO_POST_FILTER=$($cfg.post_filter) SETO_HD_TEX_DIR=$($cfg.hd_tex_dir) SETO_LANG=$langVal"
+        Write-Output "env: SETO_MANUAL=1 SETO_HOLD_WINDOW=1 SETO_SCALE=$($cfg.scale) SETO_FILTER=$($cfg.filter) SETO_RENDER_SCALE=$($cfg.render_scale) SETO_MSAA=$($cfg.msaa) SETO_POST_FILTER=$($cfg.post_filter) SETO_HD_TEX_DIR=$($cfg.hd_tex_dir) SETO_LANG=$langVal SETO_JP_VOICE=$($env:SETO_JP_VOICE)"
         Write-Output "present: $($cfg.present)"
         Write-Output "net: server=$($cfg.server) nickname=$($cfg.nickname)"
         Write-Output "flash0: $flash0"
@@ -1191,9 +1198,13 @@ $langLabels = [ordered]@{
                         <ColumnDefinition Width="96"/>
                         <ColumnDefinition Width="16"/>
                         <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="16"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <TextBlock Grid.Column="0" Text="Language" Style="{StaticResource PathLabel}"/>
                     <ComboBox x:Name="LangBox" Grid.Column="2"/>
+                    <CheckBox x:Name="JpVoiceBox" Grid.Column="4" Content="Japanese voices"
+                              VerticalAlignment="Center" Foreground="#F4F4F5"/>
                 </Grid>
             </Border>
 
@@ -1399,6 +1410,7 @@ $renderScaleBox = Get-Ctrl 'RenderScaleBox'
 $msaaBox = Get-Ctrl 'MsaaBox'
 $postFilterBox = Get-Ctrl 'PostFilterBox'
 $langBox = Get-Ctrl 'LangBox'
+$jpVoiceBox = Get-Ctrl 'JpVoiceBox'
 $renderScaleLabel = Get-Ctrl 'RenderScaleLabel'
 $msaaLabel = Get-Ctrl 'MsaaLabel'
 $postFilterLabel = Get-Ctrl 'PostFilterLabel'
@@ -1482,6 +1494,7 @@ function Apply-ConfigToUi($c) {
     $msaaBox.SelectedItem = if ($msaaLabelVal) { $msaaLabelVal } else { 'Off' }
     $postFilterBox.SelectedItem = if ($postFilterLabelVal) { $postFilterLabelVal } else { 'Off' }
     $langBox.SelectedItem = if ($langLabelVal) { $langLabelVal } else { 'English (EN)' }
+    $jpVoiceBox.IsChecked = ($c.jp_voice -eq '1')
 
     $isoBox.Text = [string]$c.iso
     $flashBox.Text = [string]$c.flash0
@@ -1509,6 +1522,7 @@ function Update-ConfigFromUi {
     $cfg.msaa = $msaaLabels[[string]$msaaBox.SelectedItem]
     $cfg.post_filter = $postFilterLabels[[string]$postFilterBox.SelectedItem]
     $cfg.lang = $langLabels[[string]$langBox.SelectedItem]
+    $cfg.jp_voice = if ($jpVoiceBox.IsChecked) { '1' } else { '0' }
     $cfg.iso = $isoBox.Text.Trim()
     $cfg.eboot = 'build/reloc/elf/eboot-reloc.elf'
     $cfg.flash0 = $flashBox.Text.Trim()
