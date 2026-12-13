@@ -90,6 +90,10 @@
 #ifndef GL_MAX_SAMPLES
 #define GL_MAX_SAMPLES 0x8D57
 #endif
+#ifndef GL_TEXTURE_MAX_ANISOTROPY
+#define GL_TEXTURE_MAX_ANISOTROPY 0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY 0x84FF
+#endif
 #ifndef GL_MULTISAMPLE
 #define GL_MULTISAMPLE 0x809D
 #endif
@@ -114,7 +118,7 @@ static int g_active;
 static int g_filter;
 static int g_post_filter;
 static GLuint g_prog, g_vao, g_vbo, g_tex;
-static GLint g_u_tex, g_u_texel, g_u_mode, g_u_flip, g_u_post, g_u_overlay;
+static GLint g_u_tex, g_u_texel, g_u_footprint, g_u_mode, g_u_flip, g_u_post, g_u_overlay;
 
 static seto_mutex_t g_ovl_lock;
 static int g_ovl_lock_ready;
@@ -138,6 +142,8 @@ static PFNGLUSEPROGRAMPROC p_glUseProgram;
 static PFNGLDELETESHADERPROC p_glDeleteShader;
 static PFNGLDELETEPROGRAMPROC p_glDeleteProgram;
 static PFNGLGETUNIFORMLOCATIONPROC p_glGetUniformLocation;
+static PFNGLGETSTRINGIPROC p_glGetStringi;
+static PFNGLGENERATEMIPMAPPROC p_glGenerateMipmap;
 static PFNGLUNIFORM1IPROC p_glUniform1i;
 static PFNGLUNIFORM3IPROC p_glUniform3i;
 static PFNGLUNIFORM2FPROC p_glUniform2f;
@@ -246,17 +252,22 @@ static GLsync g_ge_front_sync, g_present_read_sync;
 static ge_gpu_fbo g_ge_fbos[GE_MAX_FBOS];
 static int g_ge_cur_fbo_slot = -1;
 static int g_ge_cur_is_msaa;
+static GLfloat g_ge_anisotropy = 1.0f;
 typedef struct {
     GLint filt;
+    GLint min_filt;
     GLint wrap_s;
     GLint wrap_t;
     uint8_t valid;
+    uint8_t mipmaps;
 } ge_tex_param_cache;
 
 typedef struct {
     GLuint texture;
     ge_tex_param_cache params;
     uint64_t used_at;
+    size_t bytes;
+    int w, h;
     unsigned refs;
     int retain;
     char path[640];
@@ -266,6 +277,8 @@ static GLuint g_ge_tex_cache[GE_TEX_CACHE_SLOTS];
 static ge_tex_param_cache g_ge_tex_params[GE_TEX_CACHE_SLOTS];
 // Keep reusable HD images around when the guest reuses its texture slots.
 static ge_hd_texture g_ge_hd_cache[GE_TEX_CACHE_SLOTS + 64];
+static size_t g_ge_hd_bytes;
+#define GE_HD_CACHE_BYTES (256u * 1024u * 1024u)
 
 static const char *ge_cached_env(const char **slot, int *init, const char *name) {
     if (!*init) {
@@ -417,6 +430,7 @@ static const char *fs_src =
     "out vec4 o_color;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec2 u_texel;\n"
+    "uniform vec2 u_footprint;\n"
     "uniform int u_mode;\n"
     "uniform int u_post;\n"
     "uniform int u_overlay;\n"
@@ -427,6 +441,31 @@ static const char *fs_src =
     "  float p = 3.14159265 * x;\n"
     "  return 2.0 * sin(p) * sin(p * 0.5) / (p * p);\n"
     "}\n"
+    "vec3 area_sample(vec2 uv) {\n"
+    "  vec2 span = max(u_footprint, vec2(1.0));\n"
+    "  vec3 sum = vec3(0.0);\n"
+    // shortcut: use a bounded grid for very small windows, add a multistage pass if needed.
+    "  if (max(span.x, span.y) > 8.0) {\n"
+    "    for (int y = 0; y < 4; y++)\n"
+    "      for (int x = 0; x < 4; x++)\n"
+    "        sum += textureLod(u_tex, uv + ((vec2(x,y) + 0.5) / 4.0 - 0.5) * span * u_texel, 0.0).rgb;\n"
+    "    return sum / 16.0;\n"
+    "  }\n"
+    "  vec2 lo = uv / u_texel - span * 0.5;\n"
+    "  vec2 hi = lo + span;\n"
+    // Bilinear sampling combines each pair of adjacent source texels into one weighted tap.
+    "  for (float y = floor(lo.y); y < hi.y; y += 2.0) {\n"
+    "    float y1 = clamp(hi.y - y - 1.0, 0.0, 1.0);\n"
+    "    float wy = min(hi.y, y + 1.0) - max(lo.y, y) + y1;\n"
+    "    for (float x = floor(lo.x); x < hi.x; x += 2.0) {\n"
+    "      float x1 = clamp(hi.x - x - 1.0, 0.0, 1.0);\n"
+    "      float wx = min(hi.x, x + 1.0) - max(lo.x, x) + x1;\n"
+    "      vec2 st = (vec2(x + x1 / wx, y + y1 / wy) + 0.5) * u_texel;\n"
+    "      sum += textureLod(u_tex, st, 0.0).rgb * (wx * wy);\n"
+    "    }\n"
+    "  }\n"
+    "  return sum / (span.x * span.y);\n"
+    "}\n"
     "void main() {\n"
     "  if (u_overlay != 0) {\n"
     "    o_color = texture(u_tex, v_uv);\n"
@@ -435,6 +474,8 @@ static const char *fs_src =
     "  vec3 col;\n"
     "  if (u_mode < 2) {\n"
     "    col = texture(u_tex, v_uv).rgb;\n"
+    "  } else if (u_mode == 3) {\n"
+    "    col = area_sample(v_uv);\n"
     "  } else {\n"
     "    vec2 uv = v_uv * (1.0 / u_texel) - 0.5;\n"
     "    vec2 base = floor(uv);\n"
@@ -459,10 +500,12 @@ static const char *fs_src =
     "    col = (sum / wsum).rgb;\n"
     "  }\n"
     "  if (u_post == 1) {\n"
-    "    vec3 n = texture(u_tex, v_uv + vec2(0.0, u_texel.y)).rgb;\n"
-    "    vec3 s = texture(u_tex, v_uv - vec2(0.0, u_texel.y)).rgb;\n"
-    "    vec3 e = texture(u_tex, v_uv + vec2(u_texel.x, 0.0)).rgb;\n"
-    "    vec3 w = texture(u_tex, v_uv - vec2(u_texel.x, 0.0)).rgb;\n"
+    "    vec2 step_uv = (u_mode == 3 ? u_footprint : vec2(1.0)) * u_texel;\n"
+    "    vec2 dx = vec2(step_uv.x, 0.0), dy = vec2(0.0, step_uv.y);\n"
+    "    vec3 n = u_mode == 3 ? area_sample(v_uv + dy) : texture(u_tex, v_uv + dy).rgb;\n"
+    "    vec3 s = u_mode == 3 ? area_sample(v_uv - dy) : texture(u_tex, v_uv - dy).rgb;\n"
+    "    vec3 e = u_mode == 3 ? area_sample(v_uv + dx) : texture(u_tex, v_uv + dx).rgb;\n"
+    "    vec3 w = u_mode == 3 ? area_sample(v_uv - dx) : texture(u_tex, v_uv - dx).rgb;\n"
     "    vec3 mn = min(col, min(min(n, s), min(e, w)));\n"
     "    vec3 mx = max(col, max(max(n, s), max(e, w)));\n"
     "    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);\n"
@@ -547,6 +590,8 @@ static int load_gl(void) {
     SETO_GL_LOAD(PFNGLDELETESHADERPROC, glDeleteShader);
     SETO_GL_LOAD(PFNGLDELETEPROGRAMPROC, glDeleteProgram);
     SETO_GL_LOAD(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation);
+    SETO_GL_LOAD_OPT(PFNGLGETSTRINGIPROC, glGetStringi);
+    SETO_GL_LOAD_OPT(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap);
     SETO_GL_LOAD(PFNGLUNIFORM1IPROC, glUniform1i);
     SETO_GL_LOAD(PFNGLUNIFORM3IPROC, glUniform3i);
     SETO_GL_LOAD(PFNGLUNIFORM2FPROC, glUniform2f);
@@ -630,6 +675,7 @@ static int make_program(void) {
     }
     g_u_tex = p_glGetUniformLocation(g_prog, "u_tex");
     g_u_texel = p_glGetUniformLocation(g_prog, "u_texel");
+    g_u_footprint = p_glGetUniformLocation(g_prog, "u_footprint");
     g_u_mode = p_glGetUniformLocation(g_prog, "u_mode");
     g_u_flip = p_glGetUniformLocation(g_prog, "u_flip");
     g_u_post = p_glGetUniformLocation(g_prog, "u_post");
@@ -2689,12 +2735,73 @@ static void ge_hd_async_shutdown(void) {
     g_hd_async_init = 0;
 }
 
+static void ge_delete_hd_texture(ge_hd_texture *hd) {
+    if (!hd->texture) return;
+    if (g_gl_sc.bound_tex == hd->texture) g_gl_sc.bound_tex = 0;
+    glDeleteTextures(1, &hd->texture);
+    g_ge_hd_bytes -= hd->bytes;
+    hd->texture = 0;
+    hd->bytes = 0;
+}
+
 static void ge_release_hd_texture(ge_hd_texture *hd) {
-    if (hd && --hd->refs == 0 && !hd->retain) {
-        if (g_gl_sc.bound_tex == hd->texture) g_gl_sc.bound_tex = 0;
-        glDeleteTextures(1, &hd->texture);
-        hd->texture = 0;
+    if (hd && --hd->refs == 0 && !hd->retain) ge_delete_hd_texture(hd);
+}
+
+static int ge_make_hd_cache_room(const ge_hd_texture *keep, size_t bytes) {
+    if (bytes > GE_HD_CACHE_BYTES) return 0;
+    while (g_ge_hd_bytes - keep->bytes > GE_HD_CACHE_BYTES - bytes) {
+        ge_hd_texture *oldest = NULL;
+        for (size_t i = 0; i < sizeof g_ge_hd_cache / sizeof g_ge_hd_cache[0]; i++) {
+            ge_hd_texture *entry = &g_ge_hd_cache[i];
+            if (entry != keep && !entry->refs && entry->texture &&
+                (!oldest || entry->used_at < oldest->used_at)) oldest = entry;
+        }
+        if (!oldest) return 0;
+        ge_delete_hd_texture(oldest);
     }
+    return 1;
+}
+
+static int ge_make_texture_mipmaps(ge_hd_texture *hd) {
+    size_t extra = 0;
+    if (hd) {
+        int w = hd->w, h = hd->h;
+        while (w > 1 || h > 1) {
+            w = w > 1 ? w / 2 : 1;
+            h = h > 1 ? h / 2 : 1;
+            extra += (size_t)w * h * sizeof(uint32_t);
+        }
+        if (!ge_make_hd_cache_room(hd, hd->bytes + extra)) return 0;
+        hd->bytes += extra;
+        g_ge_hd_bytes += extra;
+    }
+    p_glGenerateMipmap(GL_TEXTURE_2D);
+    return 1;
+}
+
+static void ge_set_texture_params(ge_tex_param_cache *tp, GLint filt, GLint ws, GLint wt,
+                                  int use_mips) {
+    const GLint min_filt = use_mips ? GL_LINEAR_MIPMAP_LINEAR : filt;
+    if (!tp->valid || tp->min_filt != min_filt) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filt);
+        if (g_ge_anisotropy > 1.0f)
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, use_mips ? g_ge_anisotropy : 1.0f);
+        tp->min_filt = min_filt;
+    }
+    if (!tp->valid || tp->filt != filt) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+        tp->filt = filt;
+    }
+    if (!tp->valid || tp->wrap_s != ws) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
+        tp->wrap_s = ws;
+    }
+    if (!tp->valid || tp->wrap_t != wt) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
+        tp->wrap_t = wt;
+    }
+    tp->valid = 1;
 }
 
 static int ge_hd_file_exists(const char *path) {
@@ -2712,7 +2819,7 @@ static int ge_hd_file_exists(const char *path) {
 #endif
 }
 
-static ge_hd_texture *ge_get_hd_texture_file(const char *path, int allow_async, int *out_pending) {
+static ge_hd_texture *ge_get_hd_texture_file(const char *path, int *out_pending) {
     if (out_pending) *out_pending = 0;
     ge_hd_texture *victim = NULL;
     for (size_t i = 0; i < sizeof g_ge_hd_cache / sizeof g_ge_hd_cache[0]; i++) {
@@ -2733,10 +2840,8 @@ static ge_hd_texture *ge_get_hd_texture_file(const char *path, int allow_async, 
     uint32_t *pixels = NULL;
     int w = 0, h = 0;
 
-    if (allow_async) {
-        ge_hd_async_ensure_started();
-    }
-    if (allow_async && g_hd_async_worker_ok) {
+    ge_hd_async_ensure_started();
+    if (g_hd_async_worker_ok) {
         seto_mutex_lock(&g_hd_async_lock);
         int found = -1;
         int empty = -1;
@@ -2768,7 +2873,6 @@ static ge_hd_texture *ge_get_hd_texture_file(const char *path, int allow_async, 
                 return NULL;
             }
             if (job->state == GE_HD_JOB_FAILED) {
-                job->state = GE_HD_JOB_EMPTY;
                 seto_mutex_unlock(&g_hd_async_lock);
                 seto_perf_add(&g_seto_perf.hd_miss_io, 1);
                 seto_perf_add(&g_seto_perf.hd_miss_us, seto_perf_now_us() - t0);
@@ -2822,23 +2926,20 @@ static ge_hd_texture *ge_get_hd_texture_file(const char *path, int allow_async, 
                 return NULL;
             }
             seto_mutex_unlock(&g_hd_async_lock);
-            /* Fallback to synchronous load if all 64 worker slots are actively decoding. */
-            if (!ge_load_png_rgba(path, &pixels, &w, &h) &&
-                !ge_load_ppm_rgba(path, &pixels, &w, &h)) {
-                seto_perf_add(&g_seto_perf.hd_miss_io, 1);
-                seto_perf_add(&g_seto_perf.hd_miss_us, seto_perf_now_us() - t0);
-                return NULL;
-            }
-        }
-    } else {
-        if (!ge_load_png_rgba(path, &pixels, &w, &h) &&
-            !ge_load_ppm_rgba(path, &pixels, &w, &h)) {
-            seto_perf_add(&g_seto_perf.hd_miss_io, 1);
-            seto_perf_add(&g_seto_perf.hd_miss_us, seto_perf_now_us() - t0);
+            if (out_pending) *out_pending = 1;
             return NULL;
         }
+    } else {
+        return NULL;
     }
 
+    const size_t bytes = (size_t)w * h * sizeof(uint32_t);
+    if (!ge_make_hd_cache_room(victim, bytes)) {
+        free(pixels);
+        return NULL;
+    }
+
+    if (victim->params.mipmaps) ge_delete_hd_texture(victim);
     if (!victim->texture) glGenTextures(1, &victim->texture);
     if (!victim->texture) {
         free(pixels);
@@ -2850,14 +2951,16 @@ static ge_hd_texture *ge_get_hd_texture_file(const char *path, int allow_async, 
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h,
                  0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     free(pixels);
+    g_ge_hd_bytes = g_ge_hd_bytes - victim->bytes + bytes;
+    victim->bytes = bytes;
+    victim->w = w;
+    victim->h = h;
     seto_perf_add(&g_seto_perf.hd_loads, 1);
     seto_perf_add(&g_seto_perf.hd_load_us, seto_perf_now_us() - t0);
-    victim->params.valid = 0;
+    victim->params = (ge_tex_param_cache){0};
     victim->refs = 1;
     victim->used_at = ++g_ge_hd_clock;
-    // Keep large interface atlases and card fronts resident across slot rotations.
-    victim->retain = (size_t)w * h * sizeof(uint32_t) <= 16u * 1024u * 1024u ||
-                     (w == 813 && h == 1185 && strstr(path, "/moki-tcg/"));
+    victim->retain = bytes <= 16u * 1024u * 1024u;
     snprintf(victim->path, sizeof victim->path, "%s", path);
     if (g_hd_logged < 16) {
         g_hd_logged++;
@@ -2866,11 +2969,10 @@ static ge_hd_texture *ge_get_hd_texture_file(const char *path, int allow_async, 
     return victim;
 }
 
-static ge_hd_texture *ge_get_hd_texture(uint64_t hash, int32_t path_off,
-                                        int allow_async, int *out_pending) {
+static ge_hd_texture *ge_get_hd_texture(uint64_t hash, int32_t path_off, int *out_pending) {
     if (out_pending) *out_pending = 0;
     const char *dir = ge_hd_tex_dir_env();
-    if (!dir || !dir[0] || !hash || path_off == -2) return NULL;
+    if (!dir || !dir[0] || path_off == -2 || (!hash && path_off < 0)) return NULL;
 
     char ini_rel[260] = "";
     char base_dir[384] = "";
@@ -2890,27 +2992,28 @@ static ge_hd_texture *ge_get_hd_texture(uint64_t hash, int32_t path_off,
     if (ini_rel[0]) {
         int p = 0;
         snprintf(path, sizeof path, "%s/%s", base_dir, ini_rel);
-        ge_hd_texture *hd = ge_get_hd_texture_file(path, allow_async, &p);
+        ge_hd_texture *hd = ge_get_hd_texture_file(path, &p);
         if (hd) return hd;
         if (p) {
             if (out_pending) *out_pending = 1;
             return NULL;
         }
     }
+    if (!hash) return NULL;
     for (int i = 0; i < 512; i++) {
         if (g_hd_miss_hashes[i] == hash) return NULL;
     }
     {
         int p = 0;
         snprintf(path, sizeof path, "%s/%016llx.png", base_dir, (unsigned long long)hash);
-        ge_hd_texture *hd = ge_get_hd_texture_file(path, allow_async, &p);
+        ge_hd_texture *hd = ge_get_hd_texture_file(path, &p);
         if (hd) return hd;
         pending |= p;
     }
     {
         int p = 0;
         snprintf(path, sizeof path, "%s/%016llx.ppm", base_dir, (unsigned long long)hash);
-        ge_hd_texture *hd = ge_get_hd_texture_file(path, allow_async, &p);
+        ge_hd_texture *hd = ge_get_hd_texture_file(path, &p);
         if (hd) return hd;
         pending |= p;
     }
@@ -3006,6 +3109,9 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
             ge_sync_stencil_to_alpha(tf_tex);
     }
     ge_gpu_fbo *target = &g_ge_fbos[c->fbo_slot];
+    /* Preserve smooth glow ramps when enlarging additive effect textures. */
+    const int smooth_additive = target->scale > 1 && c->state.blend && c->state.blend_op == 0 &&
+        c->state.blend_dst >= 10 && (c->state.blend_dfix & 0xFFFFFFu) == 0xFFFFFFu;
 
     switch (c->prim) {
     case PSP_PRIM_POINTS:         mode = GL_POINTS;         half_px = 0.5f; break;
@@ -3025,24 +3131,18 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
     if (c->state.tex_enable && !c->state.clear &&
         c->state.tex_w > 0 && c->state.tex_h > 0) {
         if (c->card_front_path_off >= 0) {
-            card_front = ge_get_hd_texture(1, c->card_front_path_off, 0, NULL);
+            card_front = ge_get_hd_texture(0, c->card_front_path_off, NULL);
             if (!card_front) {
                 seto_perf_add(&g_seto_perf.g_draw_us, seto_perf_now_us() - t_proc0);
                 return;
             }
             tex = card_front->texture;
             tex_is_hd = 1;
-            if (!card_front->params.valid || g_gl_sc.bound_tex != tex) {
+            if (g_gl_sc.bound_tex != tex) {
                 glBindTexture(GL_TEXTURE_2D, tex);
                 g_gl_sc.bound_tex = tex;
             }
-            if (!card_front->params.valid) {
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                card_front->params.valid = 1;
-            }
+            ge_set_texture_params(&card_front->params, GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, 0);
         } else if (c->fbo_tex_slot >= 0 && c->fbo_tex_slot < GE_MAX_FBOS &&
             g_ge_fbos[c->fbo_tex_slot].used) {
             const ge_gpu_fbo *tf = &g_ge_fbos[c->fbo_tex_slot];
@@ -3083,7 +3183,7 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
                 int hd_pending = 0;
                 if (c->tex_hash != 0u)
                     ge_dump_tex_png(c->tex_hash, c->tex, c->state.tex_w, c->state.tex_h);
-                ge_hd_texture *replacement = ge_get_hd_texture(c->tex_hash, c->hd_path_off, 1, &hd_pending);
+                ge_hd_texture *replacement = ge_get_hd_texture(c->tex_hash, c->hd_path_off, &hd_pending);
                 ge_release_hd_texture(hd);
                 g_ge_hd_slots[slot] = hd = replacement;
                 if (!hd && hd_pending) {
@@ -3095,7 +3195,7 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
                 }
             } else if (!hd && g_ge_hd_pending_slots[slot] && c->tex_hash != 0u) {
                 int hd_pending = 0;
-                ge_hd_texture *replacement = ge_get_hd_texture(c->tex_hash, g_ge_hd_pending_path_off[slot], 1, &hd_pending);
+                ge_hd_texture *replacement = ge_get_hd_texture(c->tex_hash, g_ge_hd_pending_path_off[slot], &hd_pending);
                 if (replacement) {
                     g_ge_hd_slots[slot] = hd = replacement;
                     g_ge_hd_pending_slots[slot] = 0u;
@@ -3113,13 +3213,17 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
                 tex = g_ge_tex_cache[slot];
             }
             tex_is_hd = hd != NULL;
-            const GLint tfilt = (tex_is_hd || (c->state.tex_filter & 0x101)) ? GL_LINEAR : GL_NEAREST;
+            const GLint tfilt = (tex_is_hd || smooth_additive || (c->state.tex_filter & 0x101)) ?
+                               GL_LINEAR : GL_NEAREST;
             const GLint ws = c->state.tex_clamp_u ? GL_CLAMP_TO_EDGE : GL_REPEAT;
             const GLint wt = c->state.tex_clamp_v ? GL_CLAMP_TO_EDGE : GL_REPEAT;
             ge_tex_param_cache *tp = hd ? &hd->params : &g_ge_tex_params[slot];
             const int need_upload = (!hd && c->tex);
-            const int need_params = (!tp->valid || tp->filt != tfilt || tp->wrap_s != ws || tp->wrap_t != wt);
-            if (need_upload || need_params || g_gl_sc.bound_tex != tex) {
+            const int want_mips = g_ge_anisotropy > 1.0f && !c->state.through &&
+                !c->state.blend && (!c->state.atest || c->state.atest_func == 1) &&
+                (!c->state.ctest || c->state.ctest_func == 1) &&
+                (hd || need_upload || tp->valid);
+            if (need_upload || g_gl_sc.bound_tex != tex) {
                 glBindTexture(GL_TEXTURE_2D, tex);
                 g_gl_sc.bound_tex = tex;
             }
@@ -3128,17 +3232,11 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->state.tex_w, c->state.tex_h,
                              0, GL_RGBA, GL_UNSIGNED_BYTE, c->tex);
+                tp->mipmaps = 0;
             }
-            if (need_params) {
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, tfilt);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, tfilt);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
-                tp->filt = tfilt;
-                tp->wrap_s = ws;
-                tp->wrap_t = wt;
-                tp->valid = 1;
-            }
+            if (want_mips && !tp->mipmaps)
+                tp->mipmaps = ge_make_texture_mipmaps(hd);
+            ge_set_texture_params(tp, tfilt, ws, wt, want_mips && tp->mipmaps);
         }
     }
     free(c->tex);
@@ -3255,7 +3353,7 @@ static void ge_process_draw_verts(const ge_cmd *c, const psp_vertex *verts, uint
         const int cu = c->state.tex_clamp_u ? 1 : 0;
         const int cv = c->state.tex_clamp_v ? 1 : 0;
         const int tf_val = (tex_is_hd || (c->state.tex_filter & 0x101)) ? 1 : 0;
-        const int s2d = (g_ge_smart_2d && !tex_is_hd && target->scale > 1 && c->state.through &&
+        const int s2d = (g_ge_smart_2d && !smooth_additive && !tex_is_hd && target->scale > 1 && c->state.through &&
                          !tex_is_fbo && (c->state.tex_filter & 0x101) != 0) ? 1 : 0;
         const int tinit = !(g_geo_uc.sub_init & 1u);
         if (tinit || g_geo_uc.clamp_u != cu || g_geo_uc.clamp_v != cv) {
@@ -3757,6 +3855,7 @@ static void ge_free_gl(void) {
         if (g_ge_hd_cache[i].texture) glDeleteTextures(1, &g_ge_hd_cache[i].texture);
     }
     memset(g_ge_hd_cache, 0, sizeof g_ge_hd_cache);
+    g_ge_hd_bytes = 0;
     memset(g_ge_hd_slots, 0, sizeof g_ge_hd_slots);
     memset(g_ge_hd_pending_slots, 0, sizeof g_ge_hd_pending_slots);
     for (int i = 0; i < GE_TEX_CACHE_SLOTS; i++) g_ge_hd_pending_path_off[i] = -1;
@@ -4296,6 +4395,27 @@ static int gl_make_ctx_current(int is_ge_ctx) {
 #endif
 }
 
+static GLfloat ge_choose_anisotropy(void) {
+    const char *env = getenv("SETO_ANISOTROPY");
+    const int want = env ? atoi(env) : 0;
+    if (want < 2 || !p_glGenerateMipmap || !p_glGetStringi) return 1.0f;
+
+    GLint major = 0, minor = 0, count = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    int supported = major > 4 || (major == 4 && minor >= 6);
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count && !supported; i++) {
+        const char *ext = (const char *)p_glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        supported = ext && (strcmp(ext, "GL_EXT_texture_filter_anisotropic") == 0 ||
+                            strcmp(ext, "GL_ARB_texture_filter_anisotropic") == 0);
+    }
+    if (!supported) return 1.0f;
+    GLfloat limit = 1.0f;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &limit);
+    return want < limit ? (GLfloat)want : limit;
+}
+
 static seto_thread_ret_t SETO_THREAD_CALL ge_thread(seto_thread_arg_t unused) {
     int w, h;
     (void)unused;
@@ -4329,6 +4449,7 @@ static seto_thread_ret_t SETO_THREAD_CALL ge_thread(seto_thread_arg_t unused) {
 
         const char *s2d = getenv("SETO_SMART_2D");
         g_ge_smart_2d = (!s2d || !s2d[0] || s2d[0] != '0') ? 1 : 0;
+        g_ge_anisotropy = ge_choose_anisotropy();
 
         const char *rs = getenv("SETO_RENDER_SCALE");
         g_ge_auto_scale = 0;
@@ -4688,10 +4809,10 @@ static int ge_start(void *unused_create_ctx) {
         return 0;
     }
     g_ge_active = 1;
-    fprintf(stderr, "gl: GE GPU %s backend active (%dx%d, scale=%dx%s, msaa=%dx, post=%d)\n",
+    fprintf(stderr, "gl: GE GPU %s backend active (%dx%d, scale=%dx%s, msaa=%dx, anisotropy=%gx, post=%d)\n",
             g_ge_draw_mode ? "draw" : "test", g_ge_w, g_ge_h,
             g_ge_scale, g_ge_auto_scale ? " auto" : "",
-            g_ge_msaa, g_post_filter);
+            g_ge_msaa, g_ge_anisotropy, g_post_filter);
     return 1;
 }
 
@@ -4763,7 +4884,7 @@ int seto_gl_present_init(seto_native_window hwnd) {
     g_seto_perf_enabled = getenv("SETO_PERF_LOG") != NULL ? 1 : 0;
     f = getenv("SETO_FILTER");
     g_filter = f ? atoi(f) : 0;
-    if (g_filter < 0 || g_filter > 2) g_filter = 0;
+    if (g_filter < 0 || g_filter > 3) g_filter = 0;
     g_post_filter = parse_post_filter(getenv("SETO_POST_FILTER"));
 
     g_hwnd = hwnd;
@@ -4953,6 +5074,13 @@ static void ge_capture_present_ppm(int cw, int ch) {
     free(px);
 }
 
+static int gl_present_filter(int sw, int sh, int dw, int dh) {
+    if (g_filter < 2) return g_filter;
+    if (dw <= 0 || dh <= 0 || (sw == dw && sh == dh)) return 0;
+    if (g_filter == 3) return sw > dw || sh > dh ? 3 : 2;
+    return sw >= dw && sh >= dh ? 1 : 2;
+}
+
 void seto_gl_present_frame(seto_native_window hwnd, const uint32_t *rgba) {
     int cw, ch, dw, dh;
     GLint filter;
@@ -4997,9 +5125,7 @@ void seto_gl_present_frame(seto_native_window hwnd, const uint32_t *rgba) {
                         dw = cw;
                         dh = (int)((int64_t)cw * 17 / 30);
                     }
-                    int eff_mode = g_filter;
-                    if (eff_mode >= 2 && g_ge_front_w >= dw && g_ge_front_h >= dh)
-                        eff_mode = (g_ge_front_w == dw && g_ge_front_h == dh) ? 0 : 1;
+                    const int eff_mode = gl_present_filter(g_ge_front_w, g_ge_front_h, dw, dh);
                     glBindTexture(GL_TEXTURE_2D, g_ge_front_tex);
                     filter = eff_mode == 0 ? GL_NEAREST : GL_LINEAR;
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
@@ -5011,6 +5137,8 @@ void seto_gl_present_frame(seto_native_window hwnd, const uint32_t *rgba) {
                     p_glUniform2f(g_u_texel,
                                   1.0f / (GLfloat)(g_ge_front_w > 0 ? g_ge_front_w : GL_SCREEN_W),
                                   1.0f / (GLfloat)(g_ge_front_h > 0 ? g_ge_front_h : GL_SCREEN_H));
+                    if (eff_mode == 3)
+                        p_glUniform2f(g_u_footprint, (GLfloat)g_ge_front_w / dw, (GLfloat)g_ge_front_h / dh);
                     p_glUniform1i(g_u_mode, eff_mode);
                     p_glUniform1i(g_u_flip, 1);
                     p_glUniform1i(g_u_post, g_post_filter);
@@ -5101,13 +5229,16 @@ void seto_gl_present_frame(seto_native_window hwnd, const uint32_t *rgba) {
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
-    filter = g_filter == 0 ? GL_NEAREST : GL_LINEAR;
+    const int eff_mode = g_filter == 3 ? gl_present_filter(GL_SCREEN_W, GL_SCREEN_H, dw, dh) : g_filter;
+    filter = eff_mode == 0 ? GL_NEAREST : GL_LINEAR;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 
     p_glUseProgram(g_prog);
     p_glUniform2f(g_u_texel, 1.0f / GL_SCREEN_W, 1.0f / GL_SCREEN_H);
-    p_glUniform1i(g_u_mode, g_filter);
+    if (eff_mode == 3)
+        p_glUniform2f(g_u_footprint, (GLfloat)GL_SCREEN_W / dw, (GLfloat)GL_SCREEN_H / dh);
+    p_glUniform1i(g_u_mode, eff_mode);
     p_glUniform1i(g_u_flip, 0);
     p_glUniform1i(g_u_post, g_post_filter);
     p_glUniform1i(g_u_overlay, 0);
@@ -5180,7 +5311,7 @@ int seto_ge_gpu_enqueue_draw(int prim, const psp_vertex *v, int count,
     c.card_front_path_off = card_front_path_off;
     c.state = *st;
     memcpy(c.verts, v, (size_t)count * sizeof *v);
-    return ge_enqueue_wait(&c, 1000);
+    return ge_enqueue_wait(&c, card_front_path_off >= 0 ? 1 : 1000);
 }
 
 int seto_ge_gpu_enqueue_upload(int fbo_slot, int w, int h, uint32_t *rgba) {

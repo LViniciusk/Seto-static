@@ -1,0 +1,36 @@
+diff --git a/src/mem.c b/src/mem.c
+--- a/src/mem.c
++++ b/src/mem.c
+@@ -173,7 +173,8 @@
+ }
+ 
+ void *psp_mem_unwatched_ptr(uint32_t addr, uint32_t size) {
+-    if (g_wwatch || g_rwatch) return NULL;
++    if ((g_wwatch && g_wwatch >= addr && g_wwatch - addr < size) ||
++        (g_rwatch && g_rwatch >= addr && g_rwatch - addr < size)) return NULL;
+     const uint32_t a = addr & PSP_ADDR_MASK;
+     /* A span must not jump over a higher-priority module mapping. */
+     if (g_module_size && g_module_base > a && g_module_base - a < size) return NULL;
+diff --git a/src/render.c b/src/render.c
+--- a/src/render.c
++++ b/src/render.c
+@@ -3384,16 +3384,9 @@
+     }
+ 
+     for (int y = miny; y <= maxy; y++) {
+-        int w0 = edge(a, b, minx, y);   /* weight of c */
+-        int w1 = edge(b, c, minx, y);   /* weight of a */
+-        int w2 = edge(c, a, minx, y);   /* weight of b */
+-        int entered = 0;
+-        for (int x = minx; x <= maxx; x++, w0 -= dy0, w1 -= dy1, w2 -= dy2) {
+-            if (!((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0))) {
+-                if (entered) break;
+-                continue;
+-            }
+-            entered = 1;
++        int xs, xe, w0, w1, w2;
++        if (!tri_row_span(a, b, c, area, minx, maxx, y, &xs, &xe, &w0, &w1, &w2)) continue;
++        for (int x = xs; x <= xe; x++, w0 -= dy0, w1 -= dy1, w2 -= dy2) {
+             const float la = ((float)w1 + h1) * inv;
+             const float lb = ((float)w2 + h2) * inv;
+             const float lc = ((float)w0 + h0) * inv;

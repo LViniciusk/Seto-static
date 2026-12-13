@@ -1,6 +1,9 @@
 # Build output: psprecomp clone, emitted C, objects
 /build/
 
+# Private portable packages (contains copyrighted game data)
+/dist/
+
 # Proprietary game data (decrypted EBOOT, ISO, PRX)
 /private/
 /tagforce iso/

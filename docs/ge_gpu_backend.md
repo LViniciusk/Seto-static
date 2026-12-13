@@ -136,7 +136,8 @@ The software renderer remains authoritative until M3:
 - `SETO_RENDER_SCALE=auto|1..10`: Internal render resolution multiplier.
 - `SETO_SMART_2D=1|0`: Enable/disable crisp smart-2D filtering on non-HD 2D sprites.
 - `SETO_MSAA=0|2|4|8`: Hardware MSAA sample count for 3D draws (clamped to `GL_MAX_SAMPLES` and adaptively capped to `<= 21M` samples/FBO at extreme internal scales unless `SETO_FORCE_MSAA=1`; disabled automatically for through-mode 2D and clear passes).
-- `SETO_FILTER=0|1|2`: Window present scaler (`0` nearest, `1` bilinear, `2` Lanczos2).
+- `SETO_FILTER=0|1|2|3`: Window present scaler (`0` nearest, `1` bilinear, `2` Lanczos2 for enlargement, `3` Lanczos2 for enlargement and area sampling for reduction).
+- `SETO_ANISOTROPY=0|4|8|16`: Mipmaps and anisotropic minification on opaque 3D textures. Defaults to off and is capped by OpenGL support.
 - `SETO_POST_FILTER=0|1|2|3` (or `off|cas|lcd|crt`): Presenter post-processing filter.
 - `SETO_DUMP_TEX_DIR=<dir>`: Dump unique decoded textures once as `<16-hex-hash>.png`.
 - `SETO_HD_TEX_DIR=<dir>`: Load upscaled texture overrides from PPSSPP texture packs (`textures.ini` with `hash = quick | xxh32 | xxh64`, `[hashes]`, `[hashranges]`, `[reducehashranges]`, `ignoreAddress`, `<24-hex>.png`, and `<dir>/ULUS10136/textures.ini` auto-discovery) as well as direct `<16-hex-hash>.png` or `.ppm` files.

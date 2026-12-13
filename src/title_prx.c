@@ -152,6 +152,32 @@ uint32_t psp_duel_export(uint32_t nid, uint32_t *gp_out);
 #ifdef HAVE_EXTRA_CORPUS
 uint32_t psp_extra_export(uint32_t nid, uint32_t *gp_out);
 #endif
+/* The title's English hint uses U+25A1, which its font leaves blank. Keep
+ * the label the same length so adjacent entries in the message table stay put. */
+static void title_fix_random_button_hint(uint32_t table) {
+    static const uint16_t prefix[] = {0x25A1u, ' ', 'b', 'u', 't', 't', 'o', 'n', ':'};
+    static const char replacement[] = "[Square]:";
+    const uint32_t index = 76u;
+    const uint32_t offsets = 12u;
+    const uint32_t strings = 328u;
+
+    if (!psp_mem_ptr(table, strings) ||
+        psp_read32(table) != 79u ||
+        psp_read32(table + 4u) != offsets ||
+        psp_read32(table + 8u) != strings) return;
+    const uint32_t start = psp_read32(table + offsets + index * 4u);
+    const uint32_t end = psp_read32(table + offsets + (index + 1u) * 4u);
+    if (start > end || end - start < sizeof prefix || end > 4058u - strings) return;
+
+    const uint32_t text = table + strings + start;
+    if (!psp_mem_ptr(text, sizeof prefix)) return;
+    for (uint32_t i = 0; i < sizeof prefix / sizeof prefix[0]; i++) {
+        if (psp_read16(text + i * 2u) != prefix[i]) return;
+    }
+    for (uint32_t i = 0; i < sizeof replacement - 1u; i++)
+        psp_write16(text + i * 2u, (uint16_t)replacement[i]);
+}
+
 void title_import_forward(uint32_t nid) {
     if (getenv("SETO_TRACE_CONFIRM") && atomic_load(&g_scene_state) == 4 &&
         atomic_load(&g_scene_phase) == 6) {
@@ -196,9 +222,15 @@ void title_import_forward(uint32_t nid) {
     uint32_t caller_gp = psp_cpu.r[PSP_REG_GP];
     uint32_t caller_ra = psp_cpu.r[PSP_REG_RA];
     uint32_t win = psp_cpu.r[PSP_REG_A0];
+    static const char english_messages[] = "title_msg_e.bin";
+    const char *member = nid == 0xC6C15111u
+        ? psp_mem_ptr(psp_cpu.r[PSP_REG_A1], sizeof english_messages) : NULL;
+    const int fix_square_hint = member && !memcmp(member, english_messages, sizeof english_messages);
     psp_cpu.r[PSP_REG_GP] = gp;
     psp_call_from_host(addr);
     psp_cpu.r[PSP_REG_GP] = caller_gp;
+    if (fix_square_hint)
+        title_fix_random_button_hint(psp_cpu.r[PSP_REG_V0]);
     if (nid == 0xE29EEFC7u && caller_ra == 0x0066116Cu &&
         (win == 84u || win == 107u) && getenv("SETO_TRACE_NOVA")) {
         const uint32_t slot = psp_cpu.r[PSP_REG_V0];

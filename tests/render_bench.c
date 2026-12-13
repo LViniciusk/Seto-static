@@ -37,10 +37,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--checked") == 0) psp_mem_watch_write(0x03FFFFFFu);
 
     const char *names[] = { "opaque", "textured-triangles", "alpha-sprites", "stencil-background", "4444-triangles", "display-copy" };
-    /* Re-baselined on the S13 span fast path (2026-11-16). The --checked
-     * per-pixel fallback still produces the S10 values (823B687F, ...), so
-     * the two access paths diverge in edge coverage/rounding and need
-     * reconciling before --checked can serve as the parity oracle again. */
+    /* An unrelated watchpoint must leave the renderer on the span path. */
     const uint32_t expected[] = { 0xD51D4403, 0x9F34FED6, 0x1E6044B1, 0xB0BDC45B, 0x729D1C56, 0x6300F5C5 };
     const uint64_t expected_pixels[] = { 25070720, 25070720, 7670080, 30293120, 25053000, 0 };
     uint32_t display[480 * 272];
@@ -161,6 +158,19 @@ int main(int argc, char **argv) {
                 (unsigned long long)psp_render_pixels(), (unsigned long long)psp_mem_bad_access);
         failures++;
     }
+    const uint32_t watched = FB + (512 + 1) * 4;
+    psp_mem_watch_write(watched);
+    const psp_draw_state clear = {.sc_x1 = 479, .sc_y1 = 271,
+                                  .clear = 1, .clear_color = 1, .clear_alpha = 1};
+    const psp_vertex quad[] = {{0}, {.x = 2, .y = 2, .rgba = 0xAABBCCDDu}};
+    r->set_target(FB, 512, 3);
+    r->draw(PSP_PRIM_SPRITES, quad, 2, &clear);
+    if (psp_read32(watched) != 0xAABBCCDDu || psp_mem_watch_hits() != 1 ||
+            psp_mem_unwatched_ptr(FB, 4096) || !psp_mem_unwatched_ptr(TEX, 4096)) {
+        fputs("Framebuffer watch missed or blocked an unrelated span\n", stderr);
+        failures++;
+    }
+    psp_mem_watch_write(0);
     psp_mem_free();
     return failures ? 1 : 0;
 }

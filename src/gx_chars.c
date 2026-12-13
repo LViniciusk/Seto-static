@@ -1,7 +1,6 @@
-/* Pure GX Phase C character & recipe hooks (Stage 1 PoC: Yubel). */
+/* Pure GX Free Duel character and recipe hooks. */
 #include <psprecomp/mem.h>
 #include <psprecomp/hle.h>
-#include "build/gx_data/gx_yubel_deck.h"
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -20,17 +19,108 @@ extern void seto_voice_play_at3(const uint8_t *riff, uint32_t size);
 extern int seto_voice_lip_level(void);
 
 #define GX_CHAR_ID_YUBEL       137u
-#define GX_RECIPE_ID_YUBEL     336u
 #define GX_DONOR_CUTIN_STR     0x030705A0u /* "cutin_abdos01.ehp" */
 #define GX_DONOR_CUTIN_LBN     0x42A60ul
+#define GX_CUTIN_BUFFER_BASE   0x04400000u
+#define GX_CUTIN_BUFFER_SIZE   0x00190000u
+#define GX_CUTIN_SLOTS         4u
 
 /* Unused upper half of 0x06600000..0x0660FFFF GX extra window
  * (extended trunk only occupies 0x06600000..0x06600FA0). */
 #define GX_CHAR_SCRATCH        0x0660A000u
-#define GX_CHAR_SAVE_OFF       0x0000u
 #define GX_CHAR_NAME_OFF       0x0020u
-#define GX_CHAR_RNAME_OFF      0x0060u
-#define GX_CHAR_YDC_OFF        0x00C0u
+#define GX_CHAR_CLASS_OFF      0x01C0u
+#define GX_RECIPE_SCRATCH      0x06601000u
+#define GX_RECIPE_NAME_OFF     0x0004u
+#define GX_RECIPE_YDC_OFF      0x0044u
+#define GX_RECIPE_STRIDE       0x0130u
+#define GX_RECIPE_LIST_MAX     6u
+#define GX_RECIPE_INFO_SIZE    18u
+
+typedef struct {
+    uint16_t slot, frame, sound;
+} gx_cutin_sound;
+
+typedef struct {
+    uint16_t id;
+    uint16_t owner;
+    uint16_t rank;
+    const char *name;
+    const char *name_ptbr;
+    const uint8_t *deck;
+    uint32_t deck_size;
+} gx_recipe;
+
+typedef struct {
+    uint16_t id;
+    const char *name;
+    const char *cutin;
+    const char *voice;
+    uint16_t recipes[GX_RECIPE_LIST_MAX];
+    const gx_cutin_sound *sounds;
+    uint16_t disc_open_frame;
+    uint8_t duel_tab;
+    uint8_t duel_class;
+    uint16_t lines[25];
+    uint8_t joints[33];
+    uint32_t effects[5][7];
+} gx_character;
+
+typedef struct {
+    uint16_t id;
+    uint8_t costume;
+    uint8_t duel_class;
+    const char *cutin;
+    const char *voice;
+    uint16_t recipes[GX_RECIPE_LIST_MAX];
+    const uint16_t *lines;
+    uint16_t line_count;
+    uint8_t joints[33];
+    uint32_t effects[5][7];
+} gx_alt_costume;
+
+#include "build/gx_data/gx_characters.h"
+#include "build/gx_data/gx_id_map.h"
+
+#define GX_CHAR_COUNT (sizeof g_gx_characters / sizeof *g_gx_characters)
+#define GX_ALT_COSTUME_COUNT (sizeof g_gx_alt_costumes / sizeof *g_gx_alt_costumes)
+#define GX_RECIPE_COUNT (sizeof g_gx_recipes / sizeof *g_gx_recipes)
+#define GX_CHAR_SCRATCH_STRIDE 0x200u
+#define GX_CHAR_RECIPE_INFO_OFF 0xA0u
+#define GX_ALT_RECIPE_INFO_BASE 0x0660FA00u
+#define GX_ALT_CLASS_SCRATCH   0x0660FC00u
+
+_Static_assert(GX_CHAR_SCRATCH + GX_CHAR_COUNT * GX_CHAR_SCRATCH_STRIDE <= GX_ALT_RECIPE_INFO_BASE,
+               "Free Duel character scratch space exhausted");
+_Static_assert(GX_RECIPE_SCRATCH + GX_RECIPE_COUNT * GX_RECIPE_STRIDE <= GX_CHAR_SCRATCH,
+               "Free Duel recipe scratch space exhausted");
+_Static_assert(GX_ALT_RECIPE_INFO_BASE + GX_ALT_COSTUME_COUNT * GX_RECIPE_INFO_SIZE <= GX_ALT_CLASS_SCRATCH,
+               "Free Duel costume recipe scratch space exhausted");
+
+static uint8_t g_active_costume[256];
+
+static const gx_character *find_character(uint32_t id) {
+    for (size_t i = 0; i < GX_CHAR_COUNT; i++)
+        if (g_gx_characters[i].id == id) return &g_gx_characters[i];
+    return NULL;
+}
+
+static const gx_alt_costume *find_alt_costume(uint32_t id, uint32_t costume) {
+    for (size_t i = 0; i < GX_ALT_COSTUME_COUNT; i++)
+        if (g_gx_alt_costumes[i].id == id && g_gx_alt_costumes[i].costume == costume)
+            return &g_gx_alt_costumes[i];
+    return NULL;
+}
+
+static const gx_recipe *find_recipe(uint32_t id) {
+    for (size_t i = 0; i < GX_RECIPE_COUNT; i++)
+        if (g_gx_recipes[i].id == id) return &g_gx_recipes[i];
+    return NULL;
+}
+
+static uint32_t character_scratch(const gx_character *ch) {
+    return GX_CHAR_SCRATCH + (uint32_t)(ch - g_gx_characters) * GX_CHAR_SCRATCH_STRIDE;
+}
 
 static uint32_t gx_yubel_ehp;
 
@@ -86,7 +176,7 @@ static void write_utf16le(uint32_t addr, const char *ascii) {
     psp_write16(addr + (uint32_t)(i * 2u), 0u);
 }
 
-static int resolve_gx_cutin_path(const char *fname, char *out, size_t cap) {
+static int resolve_gx_path(const char *fname, char *out, size_t cap) {
     const char *env = getenv("SETO_GX_DATA_DIR");
     const char *cands[3];
     char buf[3][1024];
@@ -110,40 +200,101 @@ static int resolve_gx_cutin_path(const char *fname, char *out, size_t cap) {
     return 0;
 }
 
+static int resolve_gx_cutin_path(const char *fname, char *out, size_t cap) {
+    const char *lang = getenv("SETO_LANG");
+    if (lang && strcmp(lang, "pt-br") == 0) {
+        const char *dirs[] = {getenv("SETO_LANG_DIR"), "build/lang/pt-br", "lang/pt-br"};
+        for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+            if (!dirs[i] || !dirs[i][0]) continue;
+            snprintf(out, cap, "%s/%s", dirs[i], fname);
+            FILE *f = fopen(out, "rb");
+            if (f) {
+                fclose(f);
+                return 1;
+            }
+        }
+    }
+    return resolve_gx_path(fname, out, cap);
+}
+
 uint32_t gx_char_name_override(uint32_t chara_id) {
-    if (chara_id != GX_CHAR_ID_YUBEL) return 0u;
-    if (!psp_mem_ptr(GX_CHAR_SCRATCH, 256u)) return 0u;
-    write_utf16le(GX_CHAR_SCRATCH + GX_CHAR_NAME_OFF, "Yubel");
-    return GX_CHAR_SCRATCH + GX_CHAR_NAME_OFF;
+    const gx_character *ch = find_character(chara_id);
+    if (!ch) return 0;
+    uint32_t addr = character_scratch(ch) + GX_CHAR_NAME_OFF;
+    if (!psp_mem_ptr(addr, 64u)) return 0;
+    write_utf16le(addr, ch->name);
+    return addr;
 }
 
 uint32_t gx_char_unlock_override(uint32_t chara_id) {
-    return (chara_id == GX_CHAR_ID_YUBEL) ? 1u : 0u;
+    if (!find_character(chara_id)) return 0;
+    return chara_id == GX_CHAR_ID_YUBEL ? 1u : 3u;
+}
+
+static uint32_t write_recipe_info(uint32_t addr, const uint16_t *recipes) {
+    uint8_t *record = psp_mem_ptr(addr, GX_RECIPE_INFO_SIZE);
+    if (!record) return 0;
+    memset(record, 0, GX_RECIPE_INFO_SIZE);
+    psp_write16(addr, 3u);
+    uint16_t count = 0;
+    while (count < GX_RECIPE_LIST_MAX && recipes[count]) {
+        psp_write16(addr + 4u + 2u * count, recipes[count]);
+        count++;
+    }
+    psp_write16(addr + 2u, count);
+    return addr;
+}
+
+uint32_t gx_char_recipe_info(uint32_t chara_id) {
+    const gx_character *ch = find_character(chara_id);
+    return ch ? write_recipe_info(character_scratch(ch) + GX_CHAR_RECIPE_INFO_OFF, ch->recipes) : 0;
+}
+
+uint32_t gx_free_duel_active_costume_recipe_info(uint32_t chara_id) {
+    if (chara_id >= sizeof g_active_costume) return 0;
+    const gx_alt_costume *alt = find_alt_costume(chara_id, g_active_costume[chara_id]);
+    if (!alt) return 0;
+    uint32_t addr = GX_ALT_RECIPE_INFO_BASE + (uint32_t)(alt - g_gx_alt_costumes) * GX_RECIPE_INFO_SIZE;
+    return write_recipe_info(addr, alt->recipes);
+}
+
+static uint32_t recipe_scratch(const gx_recipe *recipe) {
+    return GX_RECIPE_SCRATCH + (uint32_t)(recipe - g_gx_recipes) * GX_RECIPE_STRIDE;
+}
+
+uint32_t gx_recipe_rank_override(uint32_t recipe_id) {
+    const gx_recipe *recipe = find_recipe(recipe_id);
+    return recipe ? recipe->rank : 0;
 }
 
 uint32_t gx_recipe_save_override(uint32_t recipe_id) {
-    if (recipe_id != GX_RECIPE_ID_YUBEL) return 0u;
-    if (!psp_mem_ptr(GX_CHAR_SCRATCH, 256u)) return 0u;
-    /* bit 0 = unlocked, bits 1..8 = owner chara_id (137) */
-    psp_write16(GX_CHAR_SCRATCH + GX_CHAR_SAVE_OFF,
-                (uint16_t)(1u | (GX_CHAR_ID_YUBEL << 1)));
-    return GX_CHAR_SCRATCH + GX_CHAR_SAVE_OFF;
+    const gx_recipe *recipe = find_recipe(recipe_id);
+    if (!recipe) return 0;
+    uint32_t addr = recipe_scratch(recipe);
+    if (!psp_mem_ptr(addr, 2u)) return 0;
+    psp_write16(addr, (uint16_t)(1u | (recipe->owner << 1)));
+    return addr;
 }
 
 uint32_t gx_recipe_name_override(uint32_t recipe_id) {
-    if (recipe_id != GX_RECIPE_ID_YUBEL) return 0u;
-    if (!psp_mem_ptr(GX_CHAR_SCRATCH, 256u)) return 0u;
-    write_utf16le(GX_CHAR_SCRATCH + GX_CHAR_RNAME_OFF, "Yubel 01");
-    return GX_CHAR_SCRATCH + GX_CHAR_RNAME_OFF;
+    const gx_recipe *recipe = find_recipe(recipe_id);
+    if (!recipe) return 0;
+    uint32_t addr = recipe_scratch(recipe) + GX_RECIPE_NAME_OFF;
+    if (!psp_mem_ptr(addr, 64u)) return 0;
+    const char *lang = getenv("SETO_LANG");
+    const char *name = recipe->name;
+    if (recipe->name_ptbr && lang && strcmp(lang, "pt-br") == 0)
+        name = recipe->name_ptbr;
+    write_utf16le(addr, name);
+    return addr;
 }
 
 uint32_t gx_recipe_ydc_override(uint32_t recipe_id) {
-    if (recipe_id != GX_RECIPE_ID_YUBEL) return 0u;
-    if (!psp_mem_ptr(GX_CHAR_SCRATCH + GX_CHAR_YDC_OFF, GX_YUBEL_YDC_SIZE)) return 0u;
-    if (psp_mem_write_block(GX_CHAR_SCRATCH + GX_CHAR_YDC_OFF,
-                            g_gx_yubel_ydc, GX_YUBEL_YDC_SIZE) != 0)
-        return 0u;
-    return GX_CHAR_SCRATCH + GX_CHAR_YDC_OFF;
+    const gx_recipe *recipe = find_recipe(recipe_id);
+    if (!recipe || recipe->deck_size > GX_RECIPE_STRIDE - GX_RECIPE_YDC_OFF) return 0;
+    uint32_t addr = recipe_scratch(recipe) + GX_RECIPE_YDC_OFF;
+    if (psp_mem_write_block(addr, recipe->deck, recipe->deck_size) != 0) return 0;
+    return addr;
 }
 
 uint32_t gx_duel_cutin_override(uint32_t chara_id, uint32_t orig_fname_ptr) {
@@ -152,8 +303,10 @@ uint32_t gx_duel_cutin_override(uint32_t chara_id, uint32_t orig_fname_ptr) {
         return orig_fname_ptr;
     }
     if (chara_id != GX_CHAR_ID_YUBEL) return orig_fname_ptr;
+    const gx_character *ch = find_character(chara_id);
+    if (!ch) return orig_fname_ptr;
     char host_path[1024];
-    if (!resolve_gx_cutin_path("cutin_yuberu01.ehp", host_path, sizeof host_path)) {
+    if (!resolve_gx_cutin_path(ch->cutin, host_path, sizeof host_path)) {
         fprintf(stderr, "gx_chars: FAILED to locate cutin_yuberu01.ehp for chara=%u\n", chara_id);
         return orig_fname_ptr;
     }
@@ -163,44 +316,261 @@ uint32_t gx_duel_cutin_override(uint32_t chara_id, uint32_t orig_fname_ptr) {
 }
 
 int gx_char_is_custom_named(uint32_t chara_id) {
-    return chara_id == GX_CHAR_ID_YUBEL;
+    return find_character(chara_id) != NULL;
 }
 
-uint32_t gx_yubel_subtitle(uint32_t model) {
-    if (psp_read32(model) != GX_CHAR_ID_YUBEL) return 0;
+unsigned gx_char_free_duel_tab(unsigned chara_id) {
+    const gx_character *ch = find_character(chara_id);
+    return ch ? ch->duel_tab : 0u;
+}
 
-    /* TF1 cut-in actions mapped to representative lines in Yubel's TF3 table. */
-    static const uint8_t line_by_action[] = {
-        [1] = 1,    /* duel start */
-        [2] = 4,    /* turn start */
-        [3] = 27,   /* draw */
-        [4] = 114,  /* set spell or trap */
-        [5] = 40,   /* activate from hand */
-        [6] = 34, [7] = 34, [20] = 34, /* activate on the field */
-        [8] = 116,  /* set monster */
-        [9] = 74, [10] = 74, [22] = 74, [23] = 74, /* summon */
-        [11] = 100, [19] = 100, /* attack */
-        [12] = 118, /* end turn */
-        [13] = 120, [14] = 125, [15] = 124, /* damage */
-        [16] = 128, [17] = 129, [18] = 130, /* duel result */
-        [21] = 40,  /* signature activation from hand */
-        [24] = 134, /* shock */
+uint32_t gx_char_selection_record(uint32_t chara_id) {
+    const gx_character *ch = find_character(chara_id);
+    if (!ch) return 0;
+    uint32_t addr = character_scratch(ch) + 4u;
+    uint8_t *record = psp_mem_ptr(addr, 24u);
+    if (!record) return 0;
+    memset(record, 0, 24u);
+    psp_write16(addr, (uint16_t)(chara_id | (1u << 10) | (1u << 13)));
+    psp_write32(addr + 4u, 0x0941A5E0u);
+    psp_write32(addr + 8u, 0x0941A5E0u);
+    psp_write32(addr + 12u, 0x0941A5E0u);
+    record[16] = ch->duel_class;
+    return addr;
+}
+
+uint32_t gx_char_costume_count(uint32_t chara_id) {
+    switch (chara_id) {
+        case 2u: case 8u: case 11u: case 143u: return 2u;
+        case 3u: return 3u;
+        case 24u: return 4u;
+        default: return 0u;
+    }
+}
+
+void gx_char_set_active_costume(uint32_t chara_id, uint32_t costume) {
+    if (chara_id < sizeof g_active_costume)
+        g_active_costume[chara_id] = (uint8_t)costume;
+}
+
+int gx_char_is_native_alt(uint32_t chara_id, uint32_t costume) {
+    return chara_id < 137u && find_alt_costume(chara_id, costume) != NULL;
+}
+
+uint32_t gx_char_selection_portrait_ex(uint32_t chara_id, uint32_t costume) {
+    if (chara_id == 11u && costume == 1u) return 0u; /* Keep TF1's native HD Obelisk Blue portrait. */
+    static uint32_t loaded[GX_CHAR_COUNT + GX_ALT_COSTUME_COUNT];
+    const gx_alt_costume *alt = find_alt_costume(chara_id, costume);
+    const gx_character *ch = alt ? NULL : find_character(chara_id);
+    if (!alt && !ch) return 0;
+    const char *cutin = alt ? alt->cutin : ch->cutin;
+    size_t index = alt ? GX_CHAR_COUNT + (size_t)(alt - g_gx_alt_costumes) : (size_t)(ch - g_gx_characters);
+    if (loaded[index]) return loaded[index];
+    const uint32_t base = 0x04A80000u, stride = 0x5000u;
+    const uint32_t total = (uint32_t)(GX_CHAR_COUNT + GX_ALT_COSTUME_COUNT) * stride;
+    if (!psp_mem_ptr(base, total) && psp_mem_map_extra(base, total) != 0) return 0;
+    char name[128], path[1024];
+    snprintf(name, sizeof name, "%.*s_portrait.gim", (int)strlen(cutin) - 4, cutin);
+    if (!resolve_gx_path(name, path, sizeof path)) return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    uint32_t addr = base + (uint32_t)index * stride;
+    uint8_t *dst = psp_mem_ptr(addr, stride);
+    size_t size = dst ? fread(dst, 1, stride, file) : 0;
+    int overflow = fgetc(file) != EOF;
+    fclose(file);
+    if (size < 128 || overflow || memcmp(dst, "MIG.", 4)) return 0;
+    loaded[index] = addr;
+    return addr;
+}
+
+static uint32_t g_mini_char_id, g_mini_cur_costume;
+
+void gx_char_set_mini_ctx(uint32_t chara_id, uint32_t costume) {
+    g_mini_char_id = chara_id;
+    g_mini_cur_costume = costume;
+}
+
+uint32_t gx_char_mini_portrait(uint32_t side) {
+    int32_t target = (int32_t)g_mini_cur_costume + (side ? 1 : -1);
+    if (target < 0) return 0u;
+    return gx_char_selection_portrait_ex(g_mini_char_id, (uint32_t)target);
+}
+
+uint32_t gx_char_selection_portrait(uint32_t chara_id) {
+    uint32_t costume = chara_id < sizeof g_active_costume ? g_active_costume[chara_id] : 0u;
+    return gx_char_selection_portrait_ex(chara_id, costume);
+}
+
+uint32_t gx_char_duel_class(uint32_t packed) {
+    static const char *const labels[][2] = {
+        [1] = {"Slifer Red", "Slifer Vermelho"},
+        [2] = {"Ra Yellow", "R\xe1 Amarelo"},
+        [3] = {"Obelisk Blue", "Obelisco Azul"},
+        [4] = {"Obelisk Blue", "Obelisco Azul"},
+        [5] = {"Teacher", "Professor(a)"},
+        [7] = {"West Academy", "Academia do Oeste"},
+        [9] = {"East Academy", "Academia do Leste"},
+        [10] = {"South Academy", "Academia do Sul"},
+        [11] = {"Other", "Outro"},
+        [12] = {"Arctic Academy", "Academia do Norte"},
     };
+    const uint32_t id = packed & 0x3FFu;
+    const uint32_t costume = (packed >> 10) & 3u;
+    const gx_alt_costume *alt = find_alt_costume(id, costume);
+    const gx_character *ch = find_character(id);
+    if (!alt && !ch) return 0;
+    const uint32_t cls = alt ? alt->duel_class : ch->duel_class;
+    if (cls >= sizeof labels / sizeof *labels || !labels[cls][0]) return 0;
+    const char *lang = getenv("SETO_LANG");
+    uint32_t addr = ch ? (character_scratch(ch) + GX_CHAR_CLASS_OFF) : GX_ALT_CLASS_SCRATCH;
+    if (!psp_mem_ptr(addr, 64u)) return 0;
+    write_utf16le(addr, labels[cls][lang && !strcmp(lang, "pt-br")]);
+    return addr;
+}
+
+int gx_char_class_color(uint32_t packed) {
+    const uint32_t id = packed & 0x3FFu;
+    const uint32_t costume = (packed >> 10) & 3u;
+    const gx_alt_costume *alt = find_alt_costume(id, costume);
+    const gx_character *ch = alt ? NULL : find_character(id);
+    if (!alt && !ch) return -1;
+    const uint32_t cls = alt ? alt->duel_class : ch->duel_class;
+    switch (cls) {
+        case 1: return 1;          /* Slifer Red */
+        case 2: return 2;          /* Ra Yellow */
+        case 3: case 4: return 3;  /* Obelisk Blue */
+        default: return 0;         /* Beige/neutral (Teacher, Foreign Academy, Other) */
+    }
+}
+
+static uint32_t load_gx_ehp(const char *path, uint32_t dst, uint32_t capacity) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+
+    uint32_t loaded = 0;
+    if (fseek(file, 0, SEEK_END) == 0) {
+        long size = ftell(file);
+        if (size >= 16 && (unsigned long)size <= capacity && fseek(file, 0, SEEK_SET) == 0) {
+            uint8_t *buffer = psp_mem_ptr(dst, (uint32_t)size);
+            if (buffer && fread(buffer, 1, (size_t)size, file) == (size_t)size &&
+                memcmp(buffer, "EHP\x03", 4) == 0 && psp_read32(dst + 4u) == (uint32_t)size)
+                loaded = (uint32_t)size;
+        }
+    }
+    fclose(file);
+    return loaded;
+}
+
+uint32_t gx_char_load_cutin(uint32_t entry, uint32_t dst, uint32_t capacity, uint32_t slot) {
+    const uint32_t id = psp_read32(entry);
+    const uint32_t costume = psp_read32(entry + 4u);
+    const gx_alt_costume *alt = find_alt_costume(id, costume);
+    const gx_character *ch = alt ? NULL : find_character(id);
+    if (!alt && (!ch || ch->id == GX_CHAR_ID_YUBEL)) return 0; /* Retain the validated donor path. */
+    char path[1024];
+    if (!resolve_gx_cutin_path(alt ? alt->cutin : ch->cutin, path, sizeof path)) return 0;
+    if (!alt && ch->id < 140u) return load_gx_ehp(path, dst, capacity);
+
+    /* Preserve each draw entry's lifetime while giving the larger TF3 models room. */
+    if (slot >= GX_CUTIN_SLOTS) return 0;
+    if (!psp_mem_ptr(GX_CUTIN_BUFFER_BASE, GX_CUTIN_SLOTS * GX_CUTIN_BUFFER_SIZE) &&
+        psp_mem_map_extra(GX_CUTIN_BUFFER_BASE, GX_CUTIN_SLOTS * GX_CUTIN_BUFFER_SIZE) != 0)
+        return 0;
+    dst = GX_CUTIN_BUFFER_BASE + slot * GX_CUTIN_BUFFER_SIZE;
+    uint32_t size = load_gx_ehp(path, dst, GX_CUTIN_BUFFER_SIZE);
+    if (size) psp_write32(entry + 8u, dst);
+    return size;
+}
+
+int32_t gx_load_field_background(uint32_t kid, uint32_t dst, uint32_t capacity) {
+    if (kid <= GX_TF1_EXT_KID_MAX - GX_NEW_CARDS || kid > GX_TF1_EXT_KID_MAX) return 0;
+    char name[32], path[1024];
+    snprintf(name, sizeof name, "fmagic%04u.ehp", (unsigned)kid);
+    uint32_t bytes = resolve_gx_path(name, path, sizeof path) ? load_gx_ehp(path, dst, capacity) : 0;
+    return bytes ? (int32_t)bytes : -1;
+}
+
+static int is_cutin_scene(uint32_t action) {
+    return action == 1u || (action >= 16u && action <= 18u);
+}
+
+static uint32_t alt_voice_key(uint32_t model, uint32_t action) {
+    if (action > 24u) return 0;
+    if (is_cutin_scene(action)) return action;
+    uint32_t cue = psp_read32(model + 96u);
+    /* Align the shared combat cue groups in the TF1 and TF3 banks. */
+    if ((action == 2u && cue >= 2u && cue <= 25u) ||
+        (action == 3u && cue >= 26u && cue <= 28u) ||
+        ((action == 5u || action == 6u || action == 7u || action == 20u || action == 21u)
+         && cue >= 29u && cue <= 73u))
+        return GX_ALT_COMBAT_CUE_BASE + cue - 2u;
+    if ((action == 9u || action == 10u || action == 22u || action == 23u) && cue >= 75u && cue <= 94u)
+        return GX_ALT_COMBAT_CUE_BASE + cue - 1u;
+    if ((action == 11u || action == 19u) && cue >= 103u && cue <= 114u)
+        return GX_ALT_COMBAT_CUE_BASE + cue - 1u;
+    if (action == 4u && cue >= 122u && cue <= 123u)
+        return GX_ALT_COMBAT_CUE_BASE + cue;
+    if (action == 8u && cue == 124u) return GX_ALT_COMBAT_CUE_BASE + 125u;
+    if ((action == 12u && cue >= 125u && cue <= 127u) ||
+        (action == 13u && cue >= 128u && cue <= 131u))
+        return GX_ALT_COMBAT_CUE_BASE + cue + 3u;
+    return action;
+}
+
+uint32_t gx_char_subtitle(uint32_t model, uint32_t native_voice_active) {
+    const uint32_t id = psp_read32(model);
     const uint32_t action = psp_read32(model + 0x40);
     const uint32_t words = psp_read32(model + 0x10);
-    if (!words || action >= sizeof line_by_action) return 0;
-    const uint32_t line = line_by_action[action];
-    return line < psp_read32(words) ? line : 0;
+    if (!words) return 0;
+    const gx_alt_costume *alt = find_alt_costume(id, psp_read32(model + 4u));
+    if (alt) {
+        uint32_t key = alt_voice_key(model, action);
+        uint32_t line = key < alt->line_count ? alt->lines[key] : 0;
+        return line && line <= psp_read32(words) ? line : 0;
+    }
+    if (native_voice_active) return 0;
+    const gx_character *ch = find_character(id);
+    if (!ch || action >= sizeof ch->lines / sizeof ch->lines[0]) return 0;
+    const uint32_t line = ch->lines[action];
+    return line && line < psp_read32(words) ? line + 1u : 0;
 }
 
-static const uint8_t *load_yubel_voice_bank(size_t *out_size) {
-    static int attempted = 0;
-    static uint8_t *bank = NULL;
-    static size_t bank_size = 0;
-    if (!attempted) {
-        attempted = 1;
+void gx_char_disc_open_timing(uint32_t model, uint32_t effect) {
+    const gx_character *ch = find_character(psp_read32(model));
+    if (!ch || !ch->disc_open_frame || psp_read32(model + 64u) != 1u) return;
+    psp_write32(effect + 4u, ch->disc_open_frame);
+    psp_write32(effect + 8u, ch->disc_open_frame + 8u);
+}
+
+int gx_char_cutin_se(uint32_t model, uint32_t slot, uint32_t frame, uint32_t flags_addr) {
+    const gx_character *ch = model ? find_character(psp_read32(model)) : NULL;
+    if (!ch) return -1;
+    int handled = ch->disc_open_frame && psp_read32(model + 64u) == 1u;
+    uint32_t flags = psp_read32(flags_addr);
+    uint32_t bit = 1u;
+    for (const gx_cutin_sound *cue = ch->sounds; cue->slot != UINT16_MAX; cue++) {
+        if (cue->slot != slot) continue;
+        handled = 1;
+        if (!(flags & bit) && frame >= cue->frame) {
+            psp_write32(flags_addr, flags | bit);
+            return cue->sound;
+        }
+        bit <<= 1;
+    }
+    return handled ? 0 : -1;
+}
+
+static const uint8_t *load_voice_bank(const char *name, size_t i, size_t *out_size) {
+    static struct {
+        uint8_t *data;
+        size_t size;
+        int attempted;
+    } banks[GX_CHAR_COUNT + GX_ALT_COSTUME_COUNT];
+    if (!banks[i].attempted) {
+        banks[i].attempted = 1;
         char path[1024];
-        if (resolve_gx_cutin_path("yubel_voice.bin", path, sizeof path)) {
+        if (resolve_gx_path(name, path, sizeof path)) {
             FILE *f = fopen(path, "rb");
             if (f) {
                 fseek(f, 0, SEEK_END);
@@ -210,8 +580,8 @@ static const uint8_t *load_yubel_voice_bank(size_t *out_size) {
                     uint8_t *buf = (uint8_t *)malloc((size_t)sz);
                     if (buf && fread(buf, 1, (size_t)sz, f) == (size_t)sz &&
                         memcmp(buf, "YVB2", 4) == 0) {
-                        bank = buf;
-                        bank_size = (size_t)sz;
+                        banks[i].data = buf;
+                        banks[i].size = (size_t)sz;
                     } else {
                         free(buf);
                     }
@@ -220,8 +590,8 @@ static const uint8_t *load_yubel_voice_bank(size_t *out_size) {
             }
         }
     }
-    if (out_size) *out_size = bank_size;
-    return bank;
+    *out_size = banks[i].size;
+    return banks[i].data;
 }
 
 static uint32_t rd_le32(const uint8_t *p) {
@@ -229,13 +599,13 @@ static uint32_t rd_le32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static int yubel_voice_lookup(uint32_t action, const uint8_t **out_riff,
-                              uint32_t *out_sz, int32_t *out_trigger) {
+static int voice_lookup(const char *name, size_t index, uint32_t action, const uint8_t **out_riff,
+                        uint32_t *out_sz, int32_t *out_trigger) {
     size_t sz = 0;
-    const uint8_t *bank = load_yubel_voice_bank(&sz);
+    const uint8_t *bank = load_voice_bank(name, index, &sz);
     if (!bank || sz < 8u) return 0;
     uint32_t count = rd_le32(bank + 4u);
-    if (action >= count || 8u + (size_t)count * 12u > sz) return 0;
+    if (action >= count || count > (sz - 8u) / 12u) return 0;
     const uint8_t *ent = bank + 8u + (size_t)action * 12u;
     uint32_t off = rd_le32(ent + 0u);
     uint32_t rsz = rd_le32(ent + 4u);
@@ -247,61 +617,79 @@ static int yubel_voice_lookup(uint32_t action, const uint8_t **out_riff,
     return 1;
 }
 
-int gx_yubel_on_cutin_frame(uint32_t model, uint32_t frame) {
-    if (!model || psp_read32(model) != GX_CHAR_ID_YUBEL) return 0;
+static uint32_t g_cutin_voice_model;
+
+int gx_char_on_cutin_frame(uint32_t model, uint32_t schedule, uint32_t frame) {
+    if (!model) return 0;
+    const uint32_t id = psp_read32(model);
+    const uint32_t action = psp_read32(model + 64u);
+    const gx_character *ch = find_character(id);
+    const gx_alt_costume *alt = find_alt_costume(id, psp_read32(model + 4u));
+    if (!ch && !alt) return 0;
     /* TF1 resets the cue index to -1 at each cut-in. Leave it pending until the TF3 cue. */
     if ((int32_t)psp_read32(model + 160u) >= 0 || !seto_jp_voice_enabled()) return 1;
-    const uint32_t action = psp_read32(model + 64u);
+    const char *voice = alt ? alt->voice : ch->voice;
+    size_t index = alt ? GX_CHAR_COUNT + (size_t)(alt - g_gx_alt_costumes)
+                       : (size_t)(ch - g_gx_characters);
     const uint8_t *riff = NULL;
     uint32_t rsz = 0;
     int32_t trigger = 0;
-    if (yubel_voice_lookup(action, &riff, &rsz, &trigger) && (int32_t)frame >= trigger) {
+    uint32_t key = alt ? alt_voice_key(model, action) : action;
+    if (!voice_lookup(voice, index, key, &riff, &rsz, &trigger)) return 1;
+    if (alt && !is_cutin_scene(action) && schedule) {
+        int32_t native_trigger = (int32_t)psp_read32(schedule + 4u);
+        if (native_trigger >= 0) trigger = native_trigger;
+    }
+    if ((int32_t)frame >= trigger) {
         psp_write32(model + 160u, 0u);
+        psp_write32(model + 92u, 0u);
+        g_cutin_voice_model = model;
         seto_voice_play_at3(riff, rsz);
     }
     return 1;
 }
 
-int gx_yubel_lip_level(uint32_t model) {
-    if (!model || psp_read32(model) != GX_CHAR_ID_YUBEL)
-        return -1;
+int gx_char_lip_level(uint32_t model) {
+    if (!model || !seto_jp_voice_enabled()) return -1;
+    const uint32_t id = psp_read32(model);
     const uint32_t action = psp_read32(model + 64u);
-    if (action <= 1u || (action >= 16u && action <= 18u) || action > 24u ||
-        (int32_t)psp_read32(model + 160u) < 0 || !seto_jp_voice_enabled())
+    const gx_alt_costume *alt = find_alt_costume(id, psp_read32(model + 4u));
+    if (alt) {
+        if (is_cutin_scene(action) || action == 0u || action > 24u) return -1;
+        if (g_cutin_voice_model != model) return 0;
+    } else if (!find_character(id)) {
         return -1;
-    return seto_voice_lip_level();
+    } else if (is_cutin_scene(action)) {
+        if (id < 152u) return -1;
+    } else if (action == 0u || action > 24u) {
+        return -1;
+    }
+    if ((int32_t)psp_read32(model + 160u) < 0) return 0;
+    int level = seto_voice_lip_level();
+    return level < 0 ? 0 : level;
 }
 
-void gx_yubel_init_controller(uint32_t model) {
-    if (psp_read32(model) == GX_CHAR_ID_YUBEL)
+void gx_char_init_controller(uint32_t model) {
+    if (find_character(psp_read32(model)))
         psp_write32(model + 28u, 0x03024470u); /* Shared cut-in frame callback. */
 }
 
-int gx_yubel_joint_override(uint32_t model, uint32_t joint) {
-    /* TF3 Yubel costume 0, joint selector at 0x03077978. */
-    static const uint8_t joints[] = {
-        42, 0, 0, 0, 19, 22, 23, 24, 25, 53, 54, 26, 27, 60, 4, 2, 1,
-        9, 7, 6, 35, 34, 33, 41, 40, 39, 12, 0, 0, 34, 0, 28, 29,
-    };
-    if (psp_read32(model) != GX_CHAR_ID_YUBEL) return -1;
-    return joint < sizeof joints ? joints[joint] : 0;
+int gx_char_joint_override(uint32_t model, uint32_t joint) {
+    const uint32_t id = psp_read32(model);
+    const gx_alt_costume *alt = find_alt_costume(id, psp_read32(model + 4u));
+    if (alt) return joint < sizeof alt->joints ? alt->joints[joint] : 0;
+    const gx_character *ch = find_character(id);
+    if (!ch) return -1;
+    return joint < sizeof ch->joints ? ch->joints[joint] : 0;
 }
 
-int gx_yubel_effect_override(uint32_t model, uint32_t pos, uint32_t rot, uint32_t socket) {
-    /* TF1 sockets 37–41 correspond to TF3 sockets 42–46. Data at 0x03094C70. */
-    static const uint32_t transforms[][7] = {
-        {0xc117d429u, 0xc03184a7u, 0x3b370d5bu, 0xbbe50f23u, 0x3f3502aeu, 0x3be50f1fu, 0x3f3502b1u},
-        {0x40fe54ceu, 0x40dfb2c6u, 0xc0335de2u, 0x3814c188u, 0xbac6f676u, 0xbc6e8445u, 0x3f7ff8fbu},
-        {0, 0, 0x42300000u, 0x3f800000u, 0, 0, 0},
-        {0x41c9ab0bu, 0xbfd30b4bu, 0xc18a4de4u, 0xbca94025u, 0xbf7bde49u, 0x3dbfca7bu, 0xbe1ab1a9u},
-        {0, 0, 0, 0, 0, 0, 0x3f800000u},
-    };
-    if (psp_read32(model) != GX_CHAR_ID_YUBEL) return -1;
+int gx_char_effect_override(uint32_t model, uint32_t pos, uint32_t rot, uint32_t socket) {
+    const gx_character *ch = find_character(psp_read32(model));
+    if (!ch) return -1;
 
     const uint32_t index = socket - 37u;
     /* Use the identity offset when the original controller has no matching socket. */
-    const uint32_t *transform = index < sizeof transforms / sizeof *transforms ?
-        transforms[index] : transforms[4];
+    const uint32_t *transform = ch->effects[index < 5u ? index : 4u];
     for (uint32_t i = 0; i < 3u; i++)
         psp_write32(pos + 4u * i, transform[i]);
     psp_write32(pos + 12u, 0x3f800000u);

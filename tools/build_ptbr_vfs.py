@@ -14,12 +14,15 @@ import base64
 import gzip
 import json
 import os
+from pathlib import Path
 import re
 import struct
+from tempfile import TemporaryDirectory
 import unicodedata
 import zipfile
 
 import build_gx_carddb as gx
+from build_tf3_chars import ALT_COSTUMES, CHARACTERS, cutin_capacity, pad_wordstbl_tf3_to_tf1
 
 
 def strip_accents_upper(s):
@@ -153,6 +156,40 @@ def build_ptbr_cardinfo(gx_data_dir, cards_data, out_dir):
     return len(ehp_out), total_n - 1, ptbr_tf1_hits, ptbr_tf3_hits, fallbacks
 
 
+def _extract_wordstbl_entry(buf, count, offsets, strings, idx):
+    if idx >= count or offsets != 12 or strings != offsets + count * 4 or len(buf) < strings:
+        return None
+    pos = strings + struct.unpack_from("<I", buf, offsets + idx * 4)[0]
+    end = pos
+    while end + 2 <= len(buf):
+        if struct.unpack_from("<H", buf, end)[0] == 0:
+            return buf[pos : end + 2]
+        end += 2
+    return None
+
+
+def sanitize_wordstbl(words, fallback):
+    count, offsets, strings = struct.unpack_from("<3I", words)
+    fb_hdr = struct.unpack_from("<3I", fallback) if len(fallback) >= 12 else (0, 0, 0)
+    fb_count, fb_offsets, fb_strings = fb_hdr
+    new_offsets = []
+    blob = bytearray()
+    for i in range(count):
+        s = _extract_wordstbl_entry(words, count, offsets, strings, i)
+        if s is None:
+            s = _extract_wordstbl_entry(fallback, fb_count, fb_offsets, fb_strings, i)
+        if s is None:
+            s = b"\x00\x00"
+        new_offsets.append(len(blob))
+        blob.extend(s)
+    new_strings = 12 + count * 4
+    return (
+        struct.pack("<3I", count, 12, new_strings)
+        + struct.pack(f"<{count}I", *new_offsets)
+        + bytes(blob)
+    )
+
+
 def build_other_ehps(tf1_iso, gx_data_dir, zip_path, out_dir):
     deck_all_gx = os.path.join(gx_data_dir, "deck_all_e.ehp")
     built = 0
@@ -176,6 +213,54 @@ def build_other_ehps(tf1_iso, gx_data_dir, zip_path, out_dir):
             out_path = os.path.join(out_dir, f"lbn_{lbn:08x}.ehp")
             with open(out_path, "wb") as f:
                 f.write(rebuilt)
+            built += 1
+
+        alt_cutin_names = {alt.archive for alt in ALT_COSTUMES}
+        for name in [char.cutin for char in CHARACTERS] + sorted(alt_cutin_names):
+            word_file = "chr_wordstbl_e.bin"
+            member = f"tf3/{name}/{word_file}"
+            base_path = os.path.join(gx_data_dir, f"{name}.ehp")
+            if member not in zf.namelist() or not os.path.isfile(base_path):
+                continue
+            with open(base_path, "rb") as f:
+                raw = f.read()
+            words = zf.read(member)
+            count, offsets, strings = struct.unpack_from("<3I", words)
+            if not 0 < count or offsets != 12 or strings != offsets + count * 4 or strings >= len(words):
+                raise ValueError(f"Invalid cut-in subtitle table for {name}")
+
+            # Keep the original offsets for the model, animation and their pointer tables.
+            size, _, files = struct.unpack_from("<I4sI", raw, 4)
+            data_offset = (size + 15) & ~15
+            localized = bytearray(raw[:size].ljust(data_offset, b"\x00"))
+            for slot in range(16, 16 + files * 8, 8):
+                name_offset, english_offset = struct.unpack_from("<II", raw, slot)
+                name_end = raw.index(b"\x00", name_offset)
+                if raw[name_offset:name_end] == word_file.encode("ascii"):
+                    english_count, = struct.unpack_from("<I", raw, english_offset)
+                    if max(count, 146) != english_count:
+                        raise ValueError(f"Subtitle indices do not match for {name}")
+                    english_len, = struct.unpack_from("<I", raw, name_end + 1)
+                    english = raw[english_offset : english_offset + english_len]
+                    words = sanitize_wordstbl(words, english)
+                    words = pad_wordstbl_tf3_to_tf1(words)
+                    struct.pack_into("<I", localized, slot + 4, data_offset)
+                    struct.pack_into("<I", localized, name_end + 1, len(words))
+                    break
+            else:
+                raise ValueError(f"No English subtitle slot in {base_path}")
+            localized.extend(words)
+            localized.extend(b"\x00" * (-len(localized) % 16))
+            struct.pack_into("<I", localized, 4, len(localized))
+            capacity = 0x190000 if name in alt_cutin_names else cutin_capacity(
+                next(c for c in CHARACTERS if c.cutin == name)
+            )
+            if len(localized) > capacity:
+                raise ValueError(f"Localized {name} exceeds the {capacity} byte cut-in buffer")
+            if name == "cutin_yuberu01":
+                localized = localized.ljust(capacity, b"\x00")
+            with open(os.path.join(out_dir, f"{name}.ehp"), "wb") as f:
+                f.write(localized)
             built += 1
 
     return built
@@ -204,18 +289,51 @@ def main():
     ap.add_argument("--out-dir", default=os.path.join(root, "build", "lang", "pt-br"))
     args = ap.parse_args()
 
-    os.makedirs(args.out_dir, exist_ok=True)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ready = out_dir / ".complete.json"
+    try:
+        previous_files = json.loads(ready.read_text(encoding="utf-8"))["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        previous_files = {}
+    ready.unlink(missing_ok=True)
 
-    cards_gz = os.path.join(args.lang_dir, "cards_ptbr.json.gz")
+    cards_gz = Path(args.lang_dir) / "cards_ptbr.json.gz"
+    zip_path = Path(args.lang_dir) / "ehp_text_overrides.zip"
+    gx_inputs = ["cardinfo_eng.ehp", "deck_all_e.ehp", "gx_id_map.h"]
+    gx_inputs += [f"{char.cutin}.ehp" for char in CHARACTERS]
+    gx_inputs += [f"{alt.archive}.ehp" for alt in ALT_COSTUMES]
+    inputs = [Path(__file__), Path(gx.__file__), Path(__file__).with_name("build_tf3_chars.py"),
+              Path(args.tf1_iso), cards_gz, zip_path]
+    inputs += [Path(args.gx_data_dir) / name for name in gx_inputs]
+    # Use Windows file-time units so the launcher can validate the same files.
+    def ticks(info):
+        return info.st_mtime_ns // 100 + 621355968000000000
+
+    mtimes = {str(path.resolve()): ticks(path.stat()) if path.is_file() else 0 for path in inputs}
     with gzip.open(cards_gz, "rt", encoding="utf-8") as gz:
         cards_data = json.load(gz)
 
-    ci_sz, total_cards, tf1_hits, tf3_hits, fallbacks = build_ptbr_cardinfo(
-        args.gx_data_dir, cards_data, args.out_dir
-    )
-    dlg_cnt, dlg_sz = write_tf3_dlg_files(cards_data, args.out_dir)
-    zip_path = os.path.join(args.lang_dir, "ehp_text_overrides.zip")
-    n_ehps = build_other_ehps(args.tf1_iso, args.gx_data_dir, zip_path, args.out_dir)
+    with TemporaryDirectory(prefix=".vfs-", dir=out_dir) as temp:
+        ci_sz, total_cards, tf1_hits, tf3_hits, fallbacks = build_ptbr_cardinfo(
+            args.gx_data_dir, cards_data, temp
+        )
+        dlg_cnt, dlg_sz = write_tf3_dlg_files(cards_data, temp)
+        n_ehps = build_other_ehps(args.tf1_iso, args.gx_data_dir, zip_path, temp)
+        files = {}
+        for path in Path(temp).iterdir():
+            info = path.stat()
+            files[path.name] = [info.st_size, ticks(info)]
+        assert len(files) == n_ehps + 3 and all(size for size, _ in files.values())
+        for name in files:
+            os.replace(Path(temp) / name, out_dir / name)
+        for name in set(previous_files) - files.keys():
+            if re.fullmatch(r"(?:lbn_[0-9a-f]{8}|cutin_[a-z0-9_]+)\.ehp", name):
+                (out_dir / name).unlink(missing_ok=True)
+        manifest = Path(temp) / ready.name
+        manifest.write_text(json.dumps({"iso": str(Path(args.tf1_iso).resolve()), "inputs": mtimes, "files": files}),
+                            encoding="utf-8")
+        os.replace(manifest, ready)
 
     print(
         f"Built PT-BR VFS in {args.out_dir}: "

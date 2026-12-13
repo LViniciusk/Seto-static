@@ -56,6 +56,7 @@ sudo apt install git cmake ninja-build gcc g++ pkg-config python3-pil \
 1. Double-click `launcher.cmd` (or run `.\launcher.ps1`).
 2. Switch to **Setup / Install**, select your `TF1.iso` and `TF3.iso`, and click **Install / Build**.
    - The setup script automatically fetches open-source `flash0` fonts from PPSSPP, clones & patches `psprecomp` and `pspdecrypt`, extracts/relocates/emits all game modules, builds the Pure GX card/shop/table data, and compiles `build/out/Seto-static.exe`.
+   - Use **TF3 Voice ISO** if your Japanese voice banks are in a separate TF3 disc image. Enable **Japanese voices** under Play to hear them.
 3. Once finished, click **Play** (only `TF1.iso` is needed at runtime).
 
 ### Option B — Command Line (Windows & Linux)
@@ -69,10 +70,31 @@ python -u tools/setup_build.py --tf1-iso "path\to\TF1.iso" --tf3-iso "path\to\TF
 **Linux (Bash):**
 ```bash
 python3 -u tools/setup_build.py --tf1-iso /path/to/TF1.iso --tf3-iso /path/to/TF3.iso
-SETO_PRESENT=gl SETO_GE_GPU=draw ./build/out/Seto-static build/reloc/elf/eboot-reloc.elf /path/to/TF1.iso
+./build/out/Tagforce
 ```
 
+You can also launch `./build/out/Tagforce` (Linux) or `.\build\out\Tagforce.exe` (Windows) directly after building to configure graphics, language, Japanese voices, HD textures, and online settings without PowerShell/Python.
+
 Pass `--clean` to force regeneration of all dependencies and emitted C files.
+Pass `--tf3-voice-iso <path>` to extract Japanese voice banks from a separate TF3 disc image.
+
+### Private Portable Packaging (Local Sharing Only)
+
+To bundle a self-contained portable folder under `dist/` (gitignored; **never upload or redistribute publicly**, as it contains game data extracted from your ISOs):
+
+```bash
+python3 tools/package_portable.py --archive
+```
+
+Pass `--no-iso` to omit `TF1.iso` from the bundle or `--hd-tex-dir <path>` to include an HD texture pack.
+
+### Offline checks
+
+```sh
+cmake --build build/out --target test-ge-queue bench-render
+```
+
+On Windows, also build `test-lbn-seek`. Run `ctest --test-dir build/out --output-on-failure`.
 
 ---
 

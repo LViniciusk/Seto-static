@@ -513,12 +513,14 @@ static uint32_t tf3_event_to_tf1(uint32_t ev) {
 
 static uint32_t tf3_req_flag_to_tf1(uint32_t flag) {
     switch (flag) {
+    case 7u:  /* Field backdrop: TF3 0x037DB594 waits on draw event 6. */
     case 12u: /* attack */
     case 34u: /* activation popup: TF3 0x037D9774 waits on the flag passed by draw */
     case 52u: /* flip popup or cut-in: TF3 0x037DB844 */
     case 54u: /* prompt */
     case 56u:
     case 57u: /* summon and set banners */
+    case 60u: /* location effect: TF3 0x037DB914 waits on draw event 55. */
         return tf3_event_to_tf1(flag);
     default:
         return flag;
@@ -977,6 +979,11 @@ static int duel_tf3_handle_export_body(uint32_t nid) {
                     fflush(stderr);
                 }
             }
+            if (tf3_ev == 7u) {
+                /* TF3 0x037DB584 sends the field spell's card ID in arg 0. */
+                const uint16_t kid = (uint16_t)psp_read32(out_ptr + 4u);
+                psp_write32(out_ptr + 4u, gx_tf3_to_tf1(kid));
+            }
             if (tf3_ev == 12u && tf1_ev == 11u) {
                 /* TF3 packs attacker as player | zone << 8; TF1 tracks player separately. */
                 const uint32_t attacker = psp_read32(out_ptr + 4u);
@@ -1002,6 +1009,17 @@ static int duel_tf3_handle_export_body(uint32_t nid) {
                 psp_write32(out_ptr + 4u, player);
                 psp_write32(out_ptr + 8u, zone);
                 psp_write32(out_ptr + 12u, uid);
+            }
+            if (tf3_ev == 60u && tf1_ev == 55u) {
+                /* TF3 draw handler 0x0005C1AC unpacks the location into
+                 * player, slot and flag before calling the visual effect.
+                 * TF1 draw handler 0x030157E8 receives those as separate bytes. */
+                const uint32_t loc = psp_read32(out_ptr + 4u);
+                const uint32_t card = psp_read32(out_ptr + 8u);
+                const uint32_t flags = psp_read32(out_ptr + 12u);
+                psp_write32(out_ptr + 4u, (loc & 1u) | (((loc >> 6) & 0xFFu) << 8));
+                psp_write32(out_ptr + 8u, ((loc >> 14) & 1u) | ((flags & 0xFFu) << 8));
+                psp_write32(out_ptr + 12u, card);
             }
             if (tf3_ev == 34u || tf3_ev == 72u) {
                 /* args[1] (out_ptr + 8) é card_id TF3 -> converter para TF1 */

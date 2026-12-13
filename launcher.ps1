@@ -97,6 +97,7 @@ $defaults = [ordered]@{
     scale        = '2'
     render_scale = 'auto'
     msaa         = '0'
+    anisotropy   = '0'
     filter       = '0'
     post_filter  = '0'
     present      = 'ged'
@@ -104,6 +105,7 @@ $defaults = [ordered]@{
     jp_voice     = '0'
     iso          = ''
     tf3_iso      = ''
+    tf3_voice_iso = ''
     eboot        = 'build/reloc/elf/eboot-reloc.elf'
     flash0       = 'build/flash0'
     hd_tex_dir   = [string]$defaultTexturePack
@@ -180,6 +182,7 @@ function Resolve-RepoPath($p) {
 function Quote($p) { return '"' + $p + '"' }
 
 function Test-Installed($cfg) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot 'build/.setup-incomplete')) { return $false }
     $exe = Join-Path $repoRoot 'build/out/Seto-static.exe'
     if (!(Test-Path -LiteralPath $exe -PathType Leaf) -or (Get-Item -LiteralPath $exe).Length -le 1000000) {
         return $false
@@ -318,7 +321,31 @@ public static class SetoConsoleFreeStart {
 '@
 }
 
+function Test-PtbrVfs([string]$dir, [string]$iso) {
+    try {
+        $manifest = Get-Content -LiteralPath (Join-Path $dir '.complete.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($manifest.iso -ne [IO.Path]::GetFullPath($iso) -or !$manifest.inputs -or !$manifest.files) { return $false }
+        foreach ($inputFile in $manifest.inputs.PSObject.Properties) {
+            $item = Get-Item -LiteralPath $inputFile.Name -ErrorAction SilentlyContinue
+            $mtime = if ($item -and !$item.PSIsContainer) { $item.LastWriteTimeUtc.Ticks } else { 0 }
+            if ($mtime -ne [long]$inputFile.Value) { return $false }
+        }
+        foreach ($outputFile in $manifest.files.PSObject.Properties) {
+            $item = Get-Item -LiteralPath (Join-Path $dir $outputFile.Name) -ErrorAction SilentlyContinue
+            $size, $mtime = $outputFile.Value
+            if (!$item -or $item.PSIsContainer -or $item.Length -ne [long]$size -or
+                $item.LastWriteTimeUtc.Ticks -ne [long]$mtime) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
+    if (Test-Path -LiteralPath (Join-Path $repoRoot 'build/.setup-incomplete')) {
+        throw 'Setup did not finish. Complete Install / Build before starting the game.'
+    }
     $iso = Resolve-RepoPath $cfg.iso
     $eboot = Resolve-RepoPath $cfg.eboot
     $flash0 = Resolve-RepoPath $cfg.flash0
@@ -363,6 +390,7 @@ function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
         $env:SETO_RENDERER = 'gl'
         $env:SETO_RENDER_SCALE = [string]$cfg.render_scale
         $env:SETO_MSAA = [string]$cfg.msaa
+        $env:SETO_ANISOTROPY = [string]$cfg.anisotropy
         if (![string]::IsNullOrWhiteSpace($cfg.hd_tex_dir)) {
             $env:SETO_HD_TEX_DIR = Resolve-RepoPath $cfg.hd_tex_dir
         }
@@ -375,16 +403,7 @@ function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
     }
     $langVal = if ([string]::IsNullOrWhiteSpace($cfg.lang)) { 'en' } else { ([string]$cfg.lang).Trim().ToLowerInvariant() }
     if ($langVal -eq 'pt-br') {
-        $langCardInfo = Join-Path $repoRoot 'build/lang/pt-br/lbn_0004b1e0.ehp'
-        $langSrcCards = Join-Path $repoRoot 'lang/pt-br/cards_ptbr.json.gz'
-        $langSrcZip   = Join-Path $repoRoot 'lang/pt-br/ehp_text_overrides.zip'
-        $needsLangBuild = (-not (Test-Path -LiteralPath $langCardInfo -PathType Leaf)) -or
-            ((Test-Path -LiteralPath $langSrcCards -PathType Leaf) -and ((Get-Item -LiteralPath $langCardInfo).LastWriteTimeUtc -lt (Get-Item -LiteralPath $langSrcCards).LastWriteTimeUtc)) -or
-            ((Test-Path -LiteralPath $langSrcZip -PathType Leaf) -and ((Get-Item -LiteralPath $langCardInfo).LastWriteTimeUtc -lt (Get-Item -LiteralPath $langSrcZip).LastWriteTimeUtc))
-        if ($needsLangBuild -and -not $DryRun) {
-            if (!(Test-Path -LiteralPath $langSrcCards -PathType Leaf)) {
-                throw 'Missing lang/pt-br/cards_ptbr.json.gz for PT-BR language mode.'
-            }
+        if (!$DryRun -and !(Test-PtbrVfs (Join-Path $repoRoot 'build/lang/pt-br') $iso)) {
             $pyCmd = Get-Command python -All -ErrorAction SilentlyContinue |
                 Where-Object { $_.Source -and ($_.Source -notlike '*\WindowsApps\*') } |
                 Select-Object -First 1 -ExpandProperty Source
@@ -398,7 +417,7 @@ function Start-Game($cfg, [switch]$DryRun, [scriptblock]$UiPump = $null) {
     if ($DryRun) {
         Write-Output "exe: $exe"
         Write-Output "args: $gameArgs"
-        Write-Output "env: SETO_MANUAL=1 SETO_HOLD_WINDOW=1 SETO_SCALE=$($cfg.scale) SETO_FILTER=$($cfg.filter) SETO_RENDER_SCALE=$($cfg.render_scale) SETO_MSAA=$($cfg.msaa) SETO_POST_FILTER=$($cfg.post_filter) SETO_HD_TEX_DIR=$($cfg.hd_tex_dir) SETO_LANG=$langVal SETO_JP_VOICE=$($env:SETO_JP_VOICE)"
+        Write-Output "env: SETO_MANUAL=1 SETO_HOLD_WINDOW=1 SETO_SCALE=$($cfg.scale) SETO_FILTER=$($cfg.filter) SETO_RENDER_SCALE=$($cfg.render_scale) SETO_MSAA=$($cfg.msaa) SETO_ANISOTROPY=$($cfg.anisotropy) SETO_POST_FILTER=$($cfg.post_filter) SETO_HD_TEX_DIR=$($cfg.hd_tex_dir) SETO_LANG=$langVal SETO_JP_VOICE=$($env:SETO_JP_VOICE)"
         Write-Output "present: $($cfg.present)"
         Write-Output "net: server=$($cfg.server) nickname=$($cfg.nickname)"
         Write-Output "flash0: $flash0"
@@ -686,9 +705,10 @@ $scaleLabels = [ordered]@{
     '3840 x 2176 (8x)' = '8'
 }
 $filterLabels = [ordered]@{
-    'Nearest'  = '0'
-    'Bilinear' = '1'
-    'Bicubic'  = '2'
+    'Nearest'         = '0'
+    'Bilinear'        = '1'
+    'Lanczos2'        = '2'
+    'Lanczos2 + Area' = '3'
 }
 $renderScaleLabels = [ordered]@{
     'Auto'             = 'auto'
@@ -704,6 +724,12 @@ $msaaLabels = [ordered]@{
     '2x'  = '2'
     '4x'  = '4'
     '8x'  = '8'
+}
+$anisotropyLabels = [ordered]@{
+    'Off' = '0'
+    '4x'  = '4'
+    '8x'  = '8'
+    '16x' = '16'
 }
 $postFilterLabels = [ordered]@{
     'Off'           = '0'
@@ -994,7 +1020,7 @@ $langLabels = [ordered]@{
                                               Margin="{TemplateBinding Padding}"
                                               VerticalAlignment="Center"
                                               HorizontalAlignment="Left"/>
-                            <Popup x:Name="Popup"
+                            <Popup x:Name="PART_Popup"
                                    Placement="Bottom"
                                    IsOpen="{TemplateBinding IsDropDownOpen}"
                                    AllowsTransparency="True"
@@ -1160,16 +1186,18 @@ $langLabels = [ordered]@{
                         </StackPanel>
 
                         <StackPanel Grid.Column="4">
-                            <TextBlock Text="Filter" Style="{StaticResource FieldLabel}"/>
-                            <ComboBox x:Name="FilterBox"/>
+                            <TextBlock Text="Scaling Filter" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="FilterBox" ToolTip="Lanczos2 + Area uses area sampling when OpenGL renders above the window resolution."/>
                         </StackPanel>
                     </Grid>
 
                     <Grid>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.4*"/>
+                            <ColumnDefinition Width="1.45*"/>
                             <ColumnDefinition Width="12"/>
                             <ColumnDefinition Width="0.8*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="1*"/>
                             <ColumnDefinition Width="12"/>
                             <ColumnDefinition Width="1.2*"/>
                         </Grid.ColumnDefinitions>
@@ -1185,6 +1213,11 @@ $langLabels = [ordered]@{
                         </StackPanel>
 
                         <StackPanel Grid.Column="4">
+                            <TextBlock x:Name="AnisotropyLabel" Text="3D Anisotropy" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="AnisotropyBox" ToolTip="Improves textures on opaque 3D surfaces viewed at an angle."/>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="6">
                             <TextBlock x:Name="PostFilterLabel" Text="Post Filter" Style="{StaticResource FieldLabel}"/>
                             <ComboBox x:Name="PostFilterBox"/>
                         </StackPanel>
@@ -1305,6 +1338,7 @@ $langLabels = [ordered]@{
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="36"/>
                         <RowDefinition Height="34"/>
+                        <RowDefinition Height="34"/>
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="96"/>
@@ -1325,6 +1359,10 @@ $langLabels = [ordered]@{
                     <Rectangle x:Name="SetupTf3Dot" Grid.Row="2" Grid.Column="1" Width="6" Height="6" Fill="#3F3F46" VerticalAlignment="Center" HorizontalAlignment="Left"/>
                     <TextBox x:Name="SetupTf3Box" Grid.Row="2" Grid.Column="2"/>
                     <Button x:Name="SetupTf3BrowseBtn" Grid.Row="2" Grid.Column="4" Content="Browse..." Style="{StaticResource SecondaryButton}"/>
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="TF3 Voice ISO" Style="{StaticResource PathLabel}"/>
+                    <TextBox x:Name="SetupTf3VoiceBox" Grid.Row="3" Grid.Column="2" ToolTip="Optional ISO containing the Japanese voice banks. Leave blank for automatic detection."/>
+                    <Button x:Name="SetupTf3VoiceBrowseBtn" Grid.Row="3" Grid.Column="4" Content="Browse..." Style="{StaticResource SecondaryButton}"/>
                 </Grid>
             </Border>
 
@@ -1408,11 +1446,13 @@ $scaleBox = Get-Ctrl 'ScaleBox'
 $filterBox = Get-Ctrl 'FilterBox'
 $renderScaleBox = Get-Ctrl 'RenderScaleBox'
 $msaaBox = Get-Ctrl 'MsaaBox'
+$anisotropyBox = Get-Ctrl 'AnisotropyBox'
 $postFilterBox = Get-Ctrl 'PostFilterBox'
 $langBox = Get-Ctrl 'LangBox'
 $jpVoiceBox = Get-Ctrl 'JpVoiceBox'
 $renderScaleLabel = Get-Ctrl 'RenderScaleLabel'
 $msaaLabel = Get-Ctrl 'MsaaLabel'
+$anisotropyLabel = Get-Ctrl 'AnisotropyLabel'
 $postFilterLabel = Get-Ctrl 'PostFilterLabel'
 
 $isoDot = Get-Ctrl 'IsoDot'
@@ -1446,6 +1486,8 @@ $setupTf1BrowseBtn = Get-Ctrl 'SetupTf1BrowseBtn'
 $setupTf3Dot = Get-Ctrl 'SetupTf3Dot'
 $setupTf3Box = Get-Ctrl 'SetupTf3Box'
 $setupTf3BrowseBtn = Get-Ctrl 'SetupTf3BrowseBtn'
+$setupTf3VoiceBox = Get-Ctrl 'SetupTf3VoiceBox'
+$setupTf3VoiceBrowseBtn = Get-Ctrl 'SetupTf3VoiceBrowseBtn'
 $setupStepText = Get-Ctrl 'SetupStepText'
 $setupProgress = Get-Ctrl 'SetupProgress'
 $setupLogBox = Get-Ctrl 'SetupLogBox'
@@ -1459,6 +1501,7 @@ foreach ($k in $filterLabels.Keys) { [void]$filterBox.Items.Add($k) }
 foreach ($k in $presentLabels.Keys) { [void]$presentBox.Items.Add($k) }
 foreach ($k in $renderScaleLabels.Keys) { [void]$renderScaleBox.Items.Add($k) }
 foreach ($k in $msaaLabels.Keys) { [void]$msaaBox.Items.Add($k) }
+foreach ($k in $anisotropyLabels.Keys) { [void]$anisotropyBox.Items.Add($k) }
 foreach ($k in $postFilterLabels.Keys) { [void]$postFilterBox.Items.Add($k) }
 foreach ($k in $langLabels.Keys) { [void]$langBox.Items.Add($k) }
 
@@ -1484,6 +1527,7 @@ function Apply-ConfigToUi($c) {
     $presentLabel = ($presentLabels.Keys | Where-Object { $presentLabels[$_] -eq [string]$c.present } | Select-Object -First 1)
     $renderScaleLabelVal = ($renderScaleLabels.Keys | Where-Object { $renderScaleLabels[$_] -eq [string]$c.render_scale } | Select-Object -First 1)
     $msaaLabelVal = ($msaaLabels.Keys | Where-Object { $msaaLabels[$_] -eq [string]$c.msaa } | Select-Object -First 1)
+    $anisotropyLabelVal = ($anisotropyLabels.Keys | Where-Object { $anisotropyLabels[$_] -eq [string]$c.anisotropy } | Select-Object -First 1)
     $postFilterLabelVal = ($postFilterLabels.Keys | Where-Object { $postFilterLabels[$_] -eq [string]$c.post_filter } | Select-Object -First 1)
     $langLabelVal = ($langLabels.Keys | Where-Object { $langLabels[$_] -eq ([string]$c.lang).ToLowerInvariant() } | Select-Object -First 1)
 
@@ -1492,6 +1536,7 @@ function Apply-ConfigToUi($c) {
     $presentBox.SelectedItem = if ($presentLabel) { $presentLabel } else { 'GDI' }
     $renderScaleBox.SelectedItem = if ($renderScaleLabelVal) { $renderScaleLabelVal } else { 'Auto' }
     $msaaBox.SelectedItem = if ($msaaLabelVal) { $msaaLabelVal } else { 'Off' }
+    $anisotropyBox.SelectedItem = if ($anisotropyLabelVal) { $anisotropyLabelVal } else { 'Off' }
     $postFilterBox.SelectedItem = if ($postFilterLabelVal) { $postFilterLabelVal } else { 'Off' }
     $langBox.SelectedItem = if ($langLabelVal) { $langLabelVal } else { 'English (EN)' }
     $jpVoiceBox.IsChecked = ($c.jp_voice -eq '1')
@@ -1512,6 +1557,7 @@ function Apply-ConfigToUi($c) {
                 else { '' }
     $setupTf1Box.Text = $tf1Guess
     $setupTf3Box.Text = $tf3Guess
+    $setupTf3VoiceBox.Text = [string]$c.tf3_voice_iso
 }
 
 function Update-ConfigFromUi {
@@ -1520,6 +1566,7 @@ function Update-ConfigFromUi {
     $cfg.present = $presentLabels[[string]$presentBox.SelectedItem]
     $cfg.render_scale = $renderScaleLabels[[string]$renderScaleBox.SelectedItem]
     $cfg.msaa = $msaaLabels[[string]$msaaBox.SelectedItem]
+    $cfg.anisotropy = $anisotropyLabels[[string]$anisotropyBox.SelectedItem]
     $cfg.post_filter = $postFilterLabels[[string]$postFilterBox.SelectedItem]
     $cfg.lang = $langLabels[[string]$langBox.SelectedItem]
     $cfg.jp_voice = if ($jpVoiceBox.IsChecked) { '1' } else { '0' }
@@ -1532,6 +1579,7 @@ function Update-ConfigFromUi {
     if (![string]::IsNullOrWhiteSpace($setupTf3Box.Text)) {
         $cfg.tf3_iso = $setupTf3Box.Text.Trim()
     }
+    $cfg.tf3_voice_iso = $setupTf3VoiceBox.Text.Trim()
 }
 
 function Refresh-PlayState {
@@ -1544,11 +1592,13 @@ function Refresh-PlayState {
 
     $renderScaleBox.IsEnabled = $isGed
     $msaaBox.IsEnabled = $isGed
+    $anisotropyBox.IsEnabled = $isGed
     $hdTexBox.IsEnabled = $isGed
     $hdTexBrowseBtn.IsEnabled = $isGed
     $hdTexClearBtn.IsEnabled = $isGed
     $renderScaleLabel.Foreground = if ($isGed) { $brushTextSec } else { $brushTextMuted }
     $msaaLabel.Foreground = if ($isGed) { $brushTextSec } else { $brushTextMuted }
+    $anisotropyLabel.Foreground = if ($isGed) { $brushTextSec } else { $brushTextMuted }
     $hdTexLabel.Foreground = if ($isGed) { $brushTextSec } else { $brushTextMuted }
 
     $missing = @()
@@ -1731,6 +1781,10 @@ $setupTf3BrowseBtn.Add_Click({
     $p = Pick-IsoFile 'Select TF3 ISO (ULES-01183)' $setupTf3Box.Text.Trim()
     if ($p) { $setupTf3Box.Text = $p }
 })
+$setupTf3VoiceBrowseBtn.Add_Click({
+    $p = Pick-IsoFile 'Select the optional TF3 Japanese voice ISO' $setupTf3VoiceBox.Text.Trim()
+    if ($p) { $setupTf3VoiceBox.Text = $p }
+})
 
 $goSetupBtn.Add_Click({
     if ([string]::IsNullOrWhiteSpace($setupTf1Box.Text) -and ![string]::IsNullOrWhiteSpace($isoBox.Text)) {
@@ -1785,11 +1839,15 @@ $setupBuildBtn.Add_Click({
     try {
         $tf1 = Resolve-RepoPath $setupTf1Box.Text.Trim()
         $tf3 = Resolve-RepoPath $setupTf3Box.Text.Trim()
+        $tf3Voice = Resolve-RepoPath $setupTf3VoiceBox.Text.Trim()
 
         if (!(Test-Path -LiteralPath $tf1 -PathType Leaf) -or !(Test-Path -LiteralPath $tf3 -PathType Leaf)) {
             $setupStatusText.Foreground = $brushErr
             $setupStatusText.Text = 'Select both TF1.iso and TF3.iso.'
             return
+        }
+        if ($tf3Voice -and !(Test-Path -LiteralPath $tf3Voice -PathType Leaf)) {
+            throw 'The selected TF3 voice ISO could not be found.'
         }
 
         $pyExe = $null
@@ -1815,6 +1873,7 @@ $setupBuildBtn.Add_Click({
 
         $cfg.iso = $setupTf1Box.Text.Trim()
         $cfg.tf3_iso = $setupTf3Box.Text.Trim()
+        $cfg.tf3_voice_iso = $setupTf3VoiceBox.Text.Trim()
         if ([string]::IsNullOrWhiteSpace($cfg.flash0)) { $cfg.flash0 = 'build/flash0' }
         $cfg.eboot = 'build/reloc/elf/eboot-reloc.elf'
         Save-Config $cfg
@@ -1834,6 +1893,7 @@ $setupBuildBtn.Add_Click({
 
         $setupScript = Join-Path $repoRoot 'tools\setup_build.py'
         $setupArgs = '-u "{0}" --tf1-iso "{1}" --tf3-iso "{2}"' -f $setupScript, $tf1, $tf3
+        if ($tf3Voice) { $setupArgs += ' --tf3-voice-iso "{0}"' -f $tf3Voice }
         $script:setupRunner = New-Object SetoSetupRunner($pyExe, $setupArgs, $repoRoot)
         Refresh-SetupState
 

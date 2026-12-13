@@ -13,6 +13,7 @@ Outputs to build/gx_data/ (ready for VFS redirection & tf3eng bridge):
   - cardh_e.cip        (CIP\\x1a 128x64 detail textures, min=4007 max=7957)
   - gx_id_map.h        (C lookup tables: tf1_ext_kid <-> tf3_kid & card counts)
   - gx_cards_report.txt
+  - fmagic*.ehp        (TF3 field spell backgrounds named by Pure GX ID)
 """
 import argparse
 import os
@@ -44,6 +45,44 @@ def read_iso_slice(iso_path, lbn, size):
     return data
 
 
+def walk_iso(iso_path):
+    """Return dict mapping upper-case ISO path -> (orig_path, lbn, size)."""
+    files = {}
+    with open(iso_path, "rb") as f:
+        f.seek(16 * 2048)
+        pvd = f.read(2048)
+        root_rec = pvd[156:190]
+        root_lbn = struct.unpack_from("<I", root_rec, 2)[0]
+        root_sz = struct.unpack_from("<I", root_rec, 10)[0]
+
+        def walk_dir(lbn, sz, prefix):
+            f.seek(lbn * 2048)
+            data = f.read(sz)
+            pos = 0
+            while pos < len(data):
+                rec_len = data[pos]
+                if rec_len == 0:
+                    pos = ((pos // 2048) + 1) * 2048
+                    continue
+                e_lbn = struct.unpack_from("<I", data, pos + 2)[0]
+                e_sz = struct.unpack_from("<I", data, pos + 10)[0]
+                flags = data[pos + 25]
+                nlen = data[pos + 32]
+                name = data[pos + 33 : pos + 33 + nlen].decode("ascii", "replace")
+                if name not in ("\x00", "\x01"):
+                    if ";" in name:
+                        name = name.split(";")[0]
+                    full = f"{prefix}/{name}" if prefix else name
+                    if flags & 2:
+                        walk_dir(e_lbn, e_sz, full)
+                    else:
+                        files[full.upper()] = (full, e_lbn, e_sz)
+                pos += rec_len
+
+        walk_dir(root_lbn, root_sz, "")
+    return files
+
+
 def parse_ehp(data):
     if data[:4] != b"EHP\x03":
         raise ValueError("Not EHP\\x03")
@@ -56,6 +95,23 @@ def parse_ehp(data):
         sz, = struct.unpack_from("<I", data, end + 1)
         entries.append((name, data[data_off : data_off + sz]))
     return entries
+
+
+def extract_field_backgrounds(tf3_iso, out_dir, new_gx):
+    iso_files = walk_iso(tf3_iso)
+    count = 0
+    for _, tf3_kid, gx_kid, *_ in new_gx:
+        entry = iso_files.get(f"PSP_GAME/USRDIR/DUEL/BG/FMAGIC{tf3_kid:04d}.EHP")
+        if entry is None:
+            continue
+        _, lbn, size = entry
+        raw = read_iso_slice(tf3_iso, lbn, size)
+        if not 16 <= size < 0x80000 or raw[:4] != b"EHP\x03" or struct.unpack_from("<I", raw, 4)[0] != size:
+            raise ValueError(f"Field background {tf3_kid} does not fit the TF1 draw loader")
+        with open(os.path.join(out_dir, f"fmagic{gx_kid:04d}.ehp"), "wb") as f:
+            f.write(raw)
+        count += 1
+    return count
 
 
 def build_ehp(files_ordered):
@@ -199,26 +255,30 @@ def convert_genre_tf3_to_tf1(g3_bytes):
     return struct.pack("<Q", v1)[:6]
 
 
-def resolve_cip_block(cip_data, kid, block_units):
+def iter_cip_blocks(cip_data, kid, block_units):
     tot, _, _, tbl_end, min_kid, max_kid, hdr_sz = struct.unpack_from("<7I", cip_data, 4)
     if kid < min_kid or kid > max_kid:
-        return None
+        return
     a, _ = struct.unpack_from("<II", cip_data, hdr_sz + (kid - min_kid) * 8)
     if a == 0 or a == 0xFFFFFFFF:
-        return None
+        return
     if a & 0x80000000:
         off = a & 0x7FFFFFFF
-        if off >= tbl_end:
-            return None
-        first_blk, _ = struct.unpack_from("<II", cip_data, off)
-        blk = first_blk & 0x7FFFFFFF
+        entries = (struct.unpack_from("<I", cip_data, pos)[0] for pos in range(off, tbl_end - 7, 8))
     else:
-        blk = a
-    byte_off = blk * 2048
+        entries = iter((a | 0x80000000,))
     byte_sz = block_units * 2048
-    if byte_off + byte_sz > len(cip_data):
-        return None
-    return cip_data[byte_off : byte_off + byte_sz]
+    for entry in entries:
+        byte_off = (entry & 0x7FFFFFFF) * 2048
+        if entry == 0xFFFFFFFF or byte_off + byte_sz > len(cip_data):
+            return
+        yield cip_data[byte_off : byte_off + byte_sz]
+        if entry & 0x80000000:
+            return
+
+
+def resolve_cip_block(cip_data, kid, block_units):
+    return next(iter_cip_blocks(cip_data, kid, block_units), None)
 
 
 def extend_tf1_cip(tf1_cip, new_blocks, block_units):
@@ -669,6 +729,7 @@ def main():
 
     total_n = tf1_n + len(new_gx)  # 2480 + 1000 = 3480
     print(f"TF1 cards={tf1_n - 1}, Excluded Synchro/Tuner={len(excl_synchro)}, Added Pure GX={len(new_gx)}, Total={total_n - 1}")
+    print(f"TF3 field backgrounds: {extract_field_backgrounds(args.tf3_iso, args.out_dir, new_gx)}")
 
     # Build expanded CARD_Name_E.bin, CARD_Desc_E.bin, CARD_Indx_E.bin
     name_blob = bytearray(tf1_files["CARD_Name_E.bin"])

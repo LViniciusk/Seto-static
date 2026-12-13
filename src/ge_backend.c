@@ -1023,12 +1023,17 @@ static void ge_sw_fallback_draw(int prim, const psp_vertex *v, int count,
 
 static void ge_draw(int prim, const psp_vertex *v, int count,
                     const psp_draw_state *st) {
+    if (!v || count <= 0 || !st) return;
+    /* CardFrontOverlay.cmake sends a path offset in the through-mode sprite's UVs. */
+    const int card_overlay = prim == PSP_PRIM_SPRITES && count == 2 && st->through &&
+        v[0].z == (float)0x5A17 && v[1].z == v[0].z &&
+        v[0].u >= 16384.0f && v[0].u < 24576.0f && v[0].v >= 0.0f && v[0].v < 16384.0f &&
+        v[1].u == v[0].u + 128.0f && v[1].v == v[0].v + 64.0f;
     const int oracle = ge_sw_oracle();
     if (!seto_ge_gpu_draw_mode() || !seto_gl_present_active()) {
-        psp_render_software.draw(prim, v, count, st);
+        if (!card_overlay) psp_render_software.draw(prim, v, count, st);
         return;
     }
-    if (!v || count <= 0 || !st) return;
 
     const uint64_t t_draw0 = seto_perf_now_us();
     seto_perf_add(&g_seto_perf.p_draws, 1);
@@ -1041,16 +1046,37 @@ static void ge_draw(int prim, const psp_vertex *v, int count,
 
     if (!ge_is_vram_target(g_target_addr, g_target_stride, g_target_fmt)) {
         ge_note_reject("offscreen", prim, count, st);
-        ge_sw_fallback_draw(prim, v, count, st, -1, draw_h);
+        if (!card_overlay) ge_sw_fallback_draw(prim, v, count, st, -1, draw_h);
         seto_perf_add(&g_seto_perf.p_draw_us, seto_perf_now_us() - t_draw0);
         return;
     }
 
     int slot = ge_fbo_ensure(g_target_addr, g_target_stride, g_target_fmt, draw_h);
     if (slot < 0) {
-        psp_render_software.draw(prim, v, count, st);
+        if (!card_overlay) psp_render_software.draw(prim, v, count, st);
         seto_perf_add(&g_seto_perf.p_draw_us, seto_perf_now_us() - t_draw0);
         return;
+    }
+
+    if (card_overlay) {
+        const int32_t face = ((int32_t)v[0].v << 13) | ((int32_t)v[0].u & 0x1FFF);
+        psp_vertex sprite[2] = { v[0], v[1] }, triangles[6];
+        sprite[0].u = sprite[0].v = 0;
+        sprite[1].u = 128;
+        sprite[1].v = 64;
+        const psp_draw_state state = {
+            .through = 1,
+            .tex_enable = 1, .tex_func = 3, .tex_alpha = 1,
+            .tex_w = 128, .tex_h = 64, .tex_clamp_u = 1, .tex_clamp_v = 1,
+            .sc_x0 = st->sc_x0, .sc_y0 = st->sc_y0,
+            .sc_x1 = st->sc_x1, .sc_y1 = st->sc_y1,
+            .reg_enable = st->reg_enable, .reg_x0 = st->reg_x0, .reg_y0 = st->reg_y0,
+            .reg_x1 = st->reg_x1, .reg_y1 = st->reg_y1,
+        };
+        const int n = ge_sprites_to_tris(sprite, 2, triangles);
+        if (n) seto_ge_gpu_enqueue_draw(PSP_PRIM_TRIANGLES, triangles, n, &state,
+                                         slot, NULL, -1, -1, 0u, face);
+        goto drawn;
     }
 
     if (!ge_state_supported(st)) {
@@ -1064,24 +1090,6 @@ static void ge_draw(int prim, const psp_vertex *v, int count,
         ge_sw_fallback_draw(prim, v, count, st, slot, draw_h);
         seto_perf_add(&g_seto_perf.p_draw_us, seto_perf_now_us() - t_draw0);
         return;
-    }
-
-    /* The translated large-card composer tags its single full-front sprite. */
-    if (prim == PSP_PRIM_SPRITES && count == 2 && st->through && st->tex_enable &&
-        st->tex_fmt == PSP_TPSM_DXT1 && st->tex_w == 128 && st->tex_h == 64 &&
-        v[0].u == 16384.0f && v[0].v == 0.0f && v[1].u == 16512.0f && v[1].v == 64.0f) {
-        const int32_t face = seto_ge_card_front_path(st->tex_addr);
-        if (face >= 0) {
-            psp_vertex sprite[2] = { v[0], v[1] }, triangles[6];
-            sprite[0].u = 0;
-            sprite[1].u = 128;
-            psp_draw_state state = *st;
-            state.cull_enable = 0;
-            const int n = ge_sprites_to_tris(sprite, 2, triangles);
-            if (n && seto_ge_gpu_enqueue_draw(PSP_PRIM_TRIANGLES, triangles, n, &state,
-                                             slot, NULL, -1, -1, 0u, face))
-                goto drawn;
-        }
     }
 
     const uint32_t *tex_px = NULL;

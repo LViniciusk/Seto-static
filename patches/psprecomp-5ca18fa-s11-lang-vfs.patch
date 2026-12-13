@@ -1,8 +1,8 @@
 diff --git a/src/hle/iofilemgr.c b/src/hle/iofilemgr.c
-index bcb3a5e..ab56b6f 100644
+index 95c4207..99a8b0f 100644
 --- a/src/hle/iofilemgr.c
 +++ b/src/hle/iofilemgr.c
-@@ -151,6 +151,93 @@ static int gx_file_kind(const char *fname) {
+@@ -151,6 +151,117 @@ static int gx_file_kind(const char *fname) {
      return 0;
  }
  
@@ -120,7 +120,7 @@ index bcb3a5e..ab56b6f 100644
  static int gx_resolve_override(const char *fname, char *out, size_t cap, uint64_t *out_sz) {
      if (!fname) return 0;
      const char *env = getenv("SETO_GX_DATA_DIR");
-@@ -194,7 +281,35 @@ static FILE *open_lbn(const char *guest, uint64_t *start, uint64_t *end, char *o
+@@ -194,11 +305,17 @@ static FILE *open_lbn(const char *guest, uint64_t *start, uint64_t *end, char *o
          return NULL;
      uint64_t ovr_sz = 0;
      if (ovr_host) ovr_host[0] = '\0';
@@ -137,17 +137,17 @@ index bcb3a5e..ab56b6f 100644
 +                fprintf(stderr, "io: cutin override LBN 0x%lx -> %s (%llu B)\n",
 +                        lbn, ovr_host, (unsigned long long)ovr_sz);
              if (getenv("PSPRECOMP_TRACE_IO"))
-@@ -254,10 +369,21 @@ static void hle_Open(void) {
+                 fprintf(stderr, "io: VFS override LBN 0x%lx -> %s (%llu bytes)\n",
+                         lbn, ovr_host, (unsigned long long)ovr_sz);
+@@ -254,10 +371,21 @@ static void hle_Open(void) {
              const char *root = getenv("PSPRECOMP_FLASH0");
              if (root)
                  snprintf(host, sizeof host, "%s/%s", root, guest + 8);
 -        } else if (gx_resolve_override(gx_guest_filename(guest), host, sizeof host, &ovr_sz)) {
--            lbn_start = 0;
--            lbn_end = ovr_sz;
--            gx_kind = gx_file_kind(gx_guest_filename(guest));
 +        } else if (cutin_resolve_guest_path(guest, host, sizeof host, &ovr_sz)) {
-+            lbn_start = 0;
-+            lbn_end = ovr_sz;
+             lbn_start = 0;
+             lbn_end = ovr_sz;
+-            gx_kind = gx_file_kind(gx_guest_filename(guest));
 +        } else {
 +            const char *gx_name = gx_guest_filename(guest);
 +            if (gx_name && !strcmp(gx_name, "cardinfo_eng.ehp") &&
@@ -163,7 +163,7 @@ index bcb3a5e..ab56b6f 100644
          }
  
          const char *mode = "rb";
-@@ -367,7 +464,47 @@ static void hle_Read(void) {
+@@ -367,7 +495,47 @@ static void hle_Read(void) {
      uint8_t *tmp = (uint8_t *)malloc(bytes);
      if (!tmp) { psp_ret(0x80020190); return; }
  
@@ -211,7 +211,7 @@ index bcb3a5e..ab56b6f 100644
      if (got && psp_mem_write_block(dst, tmp, (uint32_t)got) != 0) {
          /* Fall back to byte-at-a-time so a partially mapped destination still
           * gets what fits, and the bad-access counter records the rest. */
-@@ -454,7 +591,9 @@ static void hle_Getstat(void) {
+@@ -454,7 +622,9 @@ static void hle_Getstat(void) {
          sscanf(guest, "disc0:/sce_lbn0x%lx_size0x%lx", &lbn, &lbn_size) == 2) {
          uint64_t sz = (uint64_t)lbn_size;
          uint64_t ovr_sz = 0;
@@ -222,7 +222,8 @@ index bcb3a5e..ab56b6f 100644
              sz = ovr_sz;
          fill_io_stat(stat_addr, 0, sz, 0, 0, 0);
          psp_ret(0);
-@@ -467,7 +606,11 @@ static void hle_Getstat(void) {
+@@ -466,8 +636,14 @@ static void hle_Getstat(void) {
+     if (!strncmp(guest, "flash0:/", 8)) {
          const char *root = getenv("PSPRECOMP_FLASH0");
          if (root) snprintf(host, sizeof host, "%s/%s", root, guest + 8);
 +    } else if (cutin_resolve_guest_path(guest, host, sizeof host, &dummy_sz)) {

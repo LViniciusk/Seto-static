@@ -5,9 +5,8 @@ Outputs to lang/pt-br/:
   - cards_ptbr.json.gz       : TF1 card names/descriptions (idx 1..2479),
                                TF1 duel dialog tables (DLG_Indx_E / DLG_Text_E),
                                and TF3 card names/descriptions keyed by TF3 KID.
-  - ehp_text_overrides.zip   : Only the changed non-media subfiles (e.g. .bin,
-                               .bin.gz, .dat) from TF1-BR.iso vs TF1.iso,
-                               plus manifest.json mapping LBN -> iso_path/subfiles.
+  - ehp_text_overrides.zip   : Changed text and selected duel labels from TF1-BR,
+                               TF3 cut-in subtitles, and the TF1 LBN manifest.
 
 Requires the original and PT-BR ISOs only when regenerating lang/pt-br/;
 end users only need lang/pt-br/ (committed) + their TF1.iso and TF3.iso.
@@ -21,9 +20,18 @@ import struct
 import zipfile
 
 import build_gx_carddb as gx
+from build_tf3_chars import ALT_COSTUMES, CHARACTERS
 
 SKIP_MEDIA_EXTS = (".gmo", ".at3", ".pmf", ".png")
 START_ALL_EHP = "PSP_GAME/USRDIR/DUEL/START/START_ALL.EHP"
+BASIC_UE_EHP = "PSP_GAME/USRDIR/DUEL/BASIC_UE.EHP"
+DUEL_VS_LABELS = {
+    "vs_bg01_1_e.ehf",
+    "vs_bg01_1_e0005.gim", "vs_bg01_1_e0007.gim", "vs_bg01_1_e0008.gim",
+    "vs_bg01_1_e0012.gim", "vs_bg01_1_e0014.gim",
+    "vs_bg01_2_e0001.gim", "vs_bg01_2_e0004.gim",
+    "vs_much1_e0001.gim", "vs_much2_e0001.gim", "vs_much3_e0001.gim",
+}
 SKIP_OTHER_LANG_SUFFIXES = ("_f.bin", "_g.bin", "_i.bin", "_s.bin", "_j.bin", "_j.ehf")
 CARDINFO_PATH = "PSP_GAME/USRDIR/DUELSYS/CARDINFO_ENG.EHP"
 
@@ -103,44 +111,6 @@ def repair_strtbl(en_bytes, br_bytes, ptbr_overrides=None):
     return struct.pack("<3I", cnt, 12, new_sbase) + struct.pack(f"<{cnt}I", *new_offs) + bytes(str_blob)
 
 
-def walk_iso(iso_path):
-    """Return dict mapping upper-case ISO path -> (orig_path, lbn, size)."""
-    files = {}
-    with open(iso_path, "rb") as f:
-        f.seek(16 * 2048)
-        pvd = f.read(2048)
-        root_rec = pvd[156:190]
-        root_lbn = struct.unpack_from("<I", root_rec, 2)[0]
-        root_sz = struct.unpack_from("<I", root_rec, 10)[0]
-
-        def walk_dir(lbn, sz, prefix):
-            f.seek(lbn * 2048)
-            data = f.read(sz)
-            pos = 0
-            while pos < len(data):
-                rec_len = data[pos]
-                if rec_len == 0:
-                    pos = ((pos // 2048) + 1) * 2048
-                    continue
-                e_lbn = struct.unpack_from("<I", data, pos + 2)[0]
-                e_sz = struct.unpack_from("<I", data, pos + 10)[0]
-                flags = data[pos + 25]
-                nlen = data[pos + 32]
-                name = data[pos + 33 : pos + 33 + nlen].decode("ascii", "replace")
-                if name not in ("\x00", "\x01"):
-                    if ";" in name:
-                        name = name.split(";")[0]
-                    full = f"{prefix}/{name}" if prefix else name
-                    if flags & 2:
-                        walk_dir(e_lbn, e_sz, full)
-                    else:
-                        files[full.upper()] = (full, e_lbn, e_sz)
-                pos += rec_len
-
-        walk_dir(root_lbn, root_sz, "")
-    return files
-
-
 def extract_tf1_cards(tf1_br_iso, tf1_br_files):
     _, lbn, sz = tf1_br_files[CARDINFO_PATH]
     raw = gx.read_iso_slice(tf1_br_iso, lbn, sz)
@@ -178,7 +148,8 @@ def extract_tf3_cards(tf3_br_iso, tf3_br_files):
     return tf3_cards, tf3_dlg_indx_b64, tf3_dlg_text_b64
 
 
-def extract_ehp_overrides(tf1_iso, tf1_files, tf1_br_iso, tf1_br_files, out_zip_path):
+def extract_ehp_overrides(tf1_iso, tf1_files, tf1_br_iso, tf1_br_files,
+                          tf3_br_iso, tf3_br_files, out_zip_path):
     manifest = {}
     total_subfiles = 0
     total_raw_bytes = 0
@@ -210,7 +181,12 @@ def extract_ehp_overrides(tf1_iso, tf1_files, tf1_br_iso, tf1_br_files, out_zip_
                 if sub_lower.endswith(SKIP_MEDIA_EXTS):
                     continue
                 if sub_lower.endswith((".gim", ".ehf")):
-                    if not (key == START_ALL_EHP and sub_lower.startswith("jyanken20_")):
+                    start_label = key == START_ALL_EHP and (
+                        sub_lower.startswith("jyanken20_") or sub_lower in DUEL_VS_LABELS
+                    )
+                    # The HD selector and phase bar match the original atlas and abbreviation sprites.
+                    phase_label = key == BASIC_UE_EHP and sub_lower.startswith("phase_t_1") and sub_lower.endswith(".gim")
+                    if not (start_label or phase_label):
                         continue
                 if sub_lower.endswith(SKIP_OTHER_LANG_SUFFIXES):
                     continue
@@ -237,6 +213,16 @@ def extract_ehp_overrides(tf1_iso, tf1_files, tf1_br_iso, tf1_br_files, out_zip_
                     "subfiles": changed_subs,
                 }
 
+        dialogue_archives = [(char.cutin, char.dialogue_archive) for char in CHARACTERS]
+        dialogue_archives.extend((alt.archive, alt.archive) for alt in ALT_COSTUMES)
+        for name, archive in dialogue_archives:
+            _, lbn, size = tf3_br_files[f"PSP_GAME/USRDIR/DUEL/{archive.upper()}.EHP"]
+            subfiles = dict(gx.parse_ehp(gx.read_iso_slice(tf3_br_iso, lbn, size)))
+            words = subfiles["chr_wordstbl_e.bin"]
+            zf.writestr(f"tf3/{name}/chr_wordstbl_e.bin", words)
+            total_subfiles += 1
+            total_raw_bytes += len(words)
+
         zf.writestr(
             "manifest.json",
             json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
@@ -256,9 +242,9 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
 
-    tf1_files = walk_iso(args.tf1_iso)
-    tf1_br_files = walk_iso(args.tf1_br_iso)
-    tf3_br_files = walk_iso(args.tf3_br_iso)
+    tf1_files = gx.walk_iso(args.tf1_iso)
+    tf1_br_files = gx.walk_iso(args.tf1_br_iso)
+    tf3_br_files = gx.walk_iso(args.tf3_br_iso)
 
     tf1_cards, dlg_indx_b64, dlg_text_b64 = extract_tf1_cards(args.tf1_br_iso, tf1_br_files)
     tf3_cards, tf3_dlg_indx_b64, tf3_dlg_text_b64 = extract_tf3_cards(args.tf3_br_iso, tf3_br_files)
@@ -278,7 +264,8 @@ def main():
 
     zip_path = os.path.join(args.out_dir, "ehp_text_overrides.zip")
     n_ehps, n_subs, raw_bytes = extract_ehp_overrides(
-        args.tf1_iso, tf1_files, args.tf1_br_iso, tf1_br_files, zip_path
+        args.tf1_iso, tf1_files, args.tf1_br_iso, tf1_br_files,
+        args.tf3_br_iso, tf3_br_files, zip_path,
     )
 
     print(f"cards_ptbr.json.gz     : {os.path.getsize(cards_gz_path):,} B "

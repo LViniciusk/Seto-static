@@ -9,12 +9,16 @@ builds Pure GX data + Phase C patches, and compiles build/out/Seto-static.exe.
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import gzip
+import hashlib
+import json
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +78,7 @@ def log(msg):
 
 
 def run(cmd, cwd=ROOT):
+    cmd = [os.fspath(arg) for arg in cmd]
     log(f"> {' '.join(cmd)}")
     subprocess.run(cmd, cwd=cwd, check=True)
 
@@ -224,6 +229,11 @@ def ensure_psprecomp(jobs, clean=False):
     if "lang_resolve_lbn" not in open(iofile_path, "r", encoding="utf-8").read():
         run(["git", "-C", pre_dir, "apply", "--whitespace=nowarn", os.path.join(ROOT, "patches", "psprecomp-5ca18fa-s11-lang-vfs.patch")])
 
+    raster_patch = os.path.join(ROOT, "patches", "psprecomp-5ca18fa-raster-watch-range.patch")
+    git_apply = ["git", "-C", pre_dir, "apply", "--whitespace=nowarn"]
+    if subprocess.run([*git_apply, "--reverse", "--check", raster_patch], capture_output=True).returncode:
+        run([*git_apply, raster_patch])
+
     if clean or not os.path.isfile(recomp_exe):
         gen = pick_cmake_generator()
         cfg_cmd = [
@@ -332,17 +342,28 @@ def compact_register_c(reg_file):
     os.replace(tmp, reg_file)
 
 
-def relocate_and_emit(recomp_exe, raw_elf, reloc_elf, base_addr, emit_subdir, ns, clean=False):
+def relocate_and_emit(recomp_exe, raw_elf, reloc_elf, base_addr, emit_subdir, ns, export_elf=None):
     reloc_script = os.path.join(ROOT, "scripts", "relocate_prx.py")
-    os.makedirs(os.path.dirname(reloc_elf), exist_ok=True)
-    if clean or not os.path.isfile(reloc_elf):
-        run([sys.executable, reloc_script, raw_elf, reloc_elf, "--base", f"0x{base_addr:08X}"])
-    emit_path = os.path.join(RELOC_DIR, emit_subdir)
-    reg_file = os.path.join(emit_path, f"{ns}_register.c")
-    if clean or not os.path.isfile(reg_file):
-        os.makedirs(emit_path, exist_ok=True)
-        run([recomp_exe, "emit", reloc_elf, emit_path, ns])
-    compact_register_c(reg_file)
+    emit_path = Path(RELOC_DIR) / emit_subdir
+    emit_path.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{ns}-", dir=RELOC_DIR) as tmp:
+        stage = Path(tmp)
+        elf = stage / Path(reloc_elf).name
+        relocate = [sys.executable, reloc_script, raw_elf, elf, "--base", f"0x{base_addr:08X}"]
+        if export_elf:
+            relocate.extend(["--export-elf", export_elf])
+        run(relocate)
+        run([recomp_exe, "emit", elf, stage, ns])
+        register = stage / f"{ns}_register.c"
+        compact_register_c(str(register))
+        emitted = {path.name for path in stage.glob(f"{ns}_*") if path.suffix in {".c", ".h"}}
+        for path in emit_path.glob(f"{ns}_*"):
+            if path.suffix in {".c", ".h"} and path.name not in emitted:
+                path.unlink()
+        for name in emitted - {register.name}:
+            os.replace(stage / name, emit_path / name)
+        os.replace(elf, reloc_elf)
+        os.replace(register, emit_path / register.name)
 
 
 def extract_and_emit_all(tf1_iso, tf3_iso, recomp_exe, pdec_exe, jobs, clean=False):
@@ -351,23 +372,53 @@ def extract_and_emit_all(tf1_iso, tf3_iso, recomp_exe, pdec_exe, jobs, clean=Fal
     os.makedirs(RELOC_ELF_DIR, exist_ok=True)
     os.makedirs(GX_DATA_DIR, exist_ok=True)
 
+    def identity(path):
+        info = os.stat(path)
+        return [os.path.realpath(path), info.st_size, info.st_mtime_ns]
+
+    emitter_inputs = {
+        "relocator": hashlib.sha256((Path(ROOT) / "scripts" / "relocate_prx.py").read_bytes()).hexdigest(),
+        "emitter": identity(recomp_exe),
+    }
+    eboot_variable_imports = {"duel-draw"}
+    stamps = {
+        "tf1": {
+            **emitter_inputs, "iso": identity(tf1_iso), "decryptor": identity(pdec_exe),
+            "modules": [list(m) for m in TF1_GMODULES],
+            "eboot_variable_imports": sorted(eboot_variable_imports),
+        },
+        "tf3": {**emitter_inputs, "iso": identity(tf3_iso)},
+    }
+    refresh = {}
+    for name, identity_data in stamps.items():
+        path = os.path.join(RELOC_DIR, f".{name}-inputs.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                refresh[name] = clean or json.load(f) != identity_data
+        except (OSError, ValueError):
+            refresh[name] = True
+        if refresh[name] and os.path.isfile(path):
+            os.unlink(path)
+
     work_items = []
 
     # 1. TF1 EBOOT.BIN (~PSP -> ELF -> reloc 0x08000000 -> reloc/tagforce/)
     eboot_reloc = os.path.join(RELOC_ELF_DIR, "eboot-reloc.elf")
     eboot_reg = os.path.join(RELOC_DIR, "tagforce", "tagforce_register.c")
-    if clean or not os.path.isfile(eboot_reloc) or not os.path.isfile(eboot_reg):
+    rebuild_eboot = refresh["tf1"] or not os.path.isfile(eboot_reloc) or not os.path.isfile(eboot_reg)
+    if rebuild_eboot:
         eboot_enc = os.path.join(raw_dir, "TF1_EBOOT.BIN")
         eboot_dec = os.path.join(raw_dir, "TF1_EBOOT.elf")
         with open(eboot_enc, "wb") as f:
             f.write(read_iso_path(tf1_iso, "PSP_GAME/SYSDIR/EBOOT.BIN"))
         run([pdec_exe, "-o", eboot_dec, eboot_enc])
-        work_items.append((eboot_dec, eboot_reloc, 0x08000000, "tagforce", "tagforce"))
+        # Duel Draw needs the relocated EBOOT variable exports before translation.
+        relocate_and_emit(recomp_exe, eboot_dec, eboot_reloc, 0x08000000, "tagforce", "tagforce")
 
     # 2. TF1 sceFont_Library (LBN 0x52C0, 0x5BA0 bytes, ~SCE 64B header + ~PSP -> gzip ELF)
     font_reloc = os.path.join(RELOC_ELF_DIR, "font-reloc.elf")
     font_reg = os.path.join(RELOC_DIR, "font", "font_register.c")
-    if clean or not os.path.isfile(font_reloc) or not os.path.isfile(font_reg):
+    if refresh["tf1"] or not os.path.isfile(font_reloc) or not os.path.isfile(font_reg):
         font_blob = read_iso_lbn(tf1_iso, 0x52C0, 0x5BA0)
         font_psp = os.path.join(raw_dir, "font.psp")
         font_dec_gz = os.path.join(raw_dir, "font.elf.gz")
@@ -388,21 +439,23 @@ def extract_and_emit_all(tf1_iso, tf3_iso, recomp_exe, pdec_exe, jobs, clean=Fal
     for iso_rel, reloc_name, base_addr, emit_subdir, ns in TF1_GMODULES:
         reloc_elf = os.path.join(RELOC_ELF_DIR, reloc_name)
         reg_file = os.path.join(RELOC_DIR, emit_subdir, f"{ns}_register.c")
-        if clean or not os.path.isfile(reloc_elf) or not os.path.isfile(reg_file):
+        export_elf = eboot_reloc if emit_subdir in eboot_variable_imports else None
+        if (refresh["tf1"] or (export_elf and rebuild_eboot)
+                or not os.path.isfile(reloc_elf) or not os.path.isfile(reg_file)):
             raw_elf = os.path.join(raw_dir, os.path.basename(iso_rel))
             with open(raw_elf, "wb") as f:
                 f.write(read_iso_path(tf1_iso, iso_rel))
-            work_items.append((raw_elf, reloc_elf, base_addr, emit_subdir, ns))
+            work_items.append((raw_elf, reloc_elf, base_addr, emit_subdir, ns, export_elf))
 
     # 4. TF3 BOOT.BIN + rel_duel_eng.prx
     tf3_boot = os.path.join(GX_DATA_DIR, "tf3_BOOT.BIN")
-    if clean or not os.path.isfile(tf3_boot):
+    if refresh["tf3"] or not os.path.isfile(tf3_boot):
         with open(tf3_boot, "wb") as f:
             f.write(read_iso_path(tf3_iso, "PSP_GAME/SYSDIR/BOOT.BIN"))
 
     tf3eng_reloc = os.path.join(RELOC_ELF_DIR, "duel-tf3eng-reloc.elf")
     tf3eng_reg = os.path.join(RELOC_DIR, "duel-tf3eng", "tf3eng_register.c")
-    if clean or not os.path.isfile(tf3eng_reloc) or not os.path.isfile(tf3eng_reg):
+    if refresh["tf3"] or not os.path.isfile(tf3eng_reloc) or not os.path.isfile(tf3eng_reg):
         raw_tf3eng = os.path.join(raw_dir, "rel_duel_eng.prx")
         with open(raw_tf3eng, "wb") as f:
             f.write(read_iso_path(tf3_iso, "PSP_GAME/USRDIR/gmodule/rel_duel_eng.prx"))
@@ -413,21 +466,30 @@ def extract_and_emit_all(tf1_iso, tf3_iso, recomp_exe, pdec_exe, jobs, clean=Fal
         log(f"Relocating and emitting {len(work_items)} module(s) with {workers} worker(s)...")
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [
-                pool.submit(relocate_and_emit, recomp_exe, raw_elf, reloc_elf, base_addr, emit_subdir, ns, clean=clean)
-                for raw_elf, reloc_elf, base_addr, emit_subdir, ns in work_items
+                pool.submit(relocate_and_emit, recomp_exe, *item)
+                for item in work_items
             ]
             for fut in as_completed(futs):
                 fut.result()
 
+    for name, identity_data in stamps.items():
+        if refresh[name]:
+            path = os.path.join(RELOC_DIR, f".{name}-inputs.json")
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(identity_data, f)
+            os.replace(path + ".tmp", path)
 
-def build_gx_data_and_patch(tf1_iso, tf3_iso):
+
+def build_gx_data_and_patch(tf1_iso, tf3_iso, tf3_voice_iso=None):
     run([
         sys.executable, os.path.join(ROOT, "tools", "build_gx_carddb.py"),
         "--tf1-iso", tf1_iso, "--tf3-iso", tf3_iso, "--out-dir", GX_DATA_DIR,
     ])
+    voice_args = ["--tf3-voice-iso", tf3_voice_iso] if tf3_voice_iso else []
     run([
         sys.executable, os.path.join(ROOT, "tools", "build_tf3_chars.py"),
         "--tf1-iso", tf1_iso, "--tf3-iso", tf3_iso, "--gx-data-dir", GX_DATA_DIR,
+        *voice_args,
     ])
     run([
         sys.executable, os.path.join(ROOT, "tools", "gen_arch_tables.py"),
@@ -464,16 +526,23 @@ def build_host(tf3_iso, jobs):
         f"-DPython3_EXECUTABLE={sys.executable}",
         f"-DSETO_TF3_SHOP_ISO={tf3_iso}",
     ])
-    run(["cmake", "--build", out_build, "--target", "Seto-static", "-j", str(jobs)])
+    run(["cmake", "--build", out_build, "--target", "Seto-static", "Tagforce", "-j", str(jobs)])
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tf1-iso", required=True)
     ap.add_argument("--tf3-iso", required=True)
+    ap.add_argument("--tf3-voice-iso", help="optional TF3 ISO containing Japanese voice banks")
     ap.add_argument("--jobs", type=int, default=(os.cpu_count() or 8))
     ap.add_argument("--clean", action="store_true")
     args = ap.parse_args()
+    args.tf1_iso = os.path.abspath(args.tf1_iso)
+    args.tf3_iso = os.path.abspath(args.tf3_iso)
+    if args.tf3_voice_iso:
+        args.tf3_voice_iso = os.path.abspath(args.tf3_voice_iso)
+        if not os.path.isfile(args.tf3_voice_iso):
+            ap.error(f"TF3 voice ISO not found: {args.tf3_voice_iso}")
 
     os.makedirs(BUILD, exist_ok=True)
     log("[1/7] Checking build toolchain and ISOs...")
@@ -490,23 +559,29 @@ def main():
         pdec_exe = f_pdec.result()
     log("[4/7] Dependencies ready.")
 
+    incomplete = Path(BUILD) / ".setup-incomplete"
+    incomplete.touch()
     log("[5/7] Extracting, decrypting, relocating and emitting corpora...")
     extract_and_emit_all(args.tf1_iso, args.tf3_iso, recomp_exe, pdec_exe, args.jobs, clean=args.clean)
 
     log("[6/7] Generating Pure GX data and applying Phase C patches...")
-    build_gx_data_and_patch(args.tf1_iso, args.tf3_iso)
+    build_gx_data_and_patch(args.tf1_iso, args.tf3_iso, args.tf3_voice_iso)
 
-    log(f"[7/7] Building Seto-static{EXE_EXT}...")
+    log(f"[7/7] Building Seto-static{EXE_EXT} and Tagforce{EXE_EXT}...")
     build_host(args.tf3_iso, args.jobs)
 
     exe_path = os.path.join(BUILD, "out", f"Seto-static{EXE_EXT}")
     if not os.path.isfile(exe_path):
         raise RuntimeError(f"Build finished but {exe_path} was not produced.")
+    launcher_path = os.path.join(BUILD, "out", f"Tagforce{EXE_EXT}")
+    if not os.path.isfile(launcher_path):
+        raise RuntimeError(f"Build finished but {launcher_path} was not produced.")
     if not os.path.isfile(os.path.join(FLASH0_DIR, "font", "ltn0.pgf")):
         raise RuntimeError(f"flash0 fonts missing under {FLASH0_DIR}")
     raw_dir = os.path.join(BUILD, "_setup_raw")
     if os.path.isdir(raw_dir):
         shutil.rmtree(raw_dir, ignore_errors=True)
+    incomplete.unlink()
     log("SETUP_COMPLETE")
 
 
